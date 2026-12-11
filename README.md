@@ -106,7 +106,8 @@ invalid configuration, a closed server, an empty handler and cancellation.
 
 `HttpConcurrentServer` and `HttpsConcurrentServer` add `start`,
 `local_endpoint`, blocking `serve(Handler)`, `request_stop`, bounded-wait
-`stop(wait_ms)`, and `stats`. `ConcurrentServerConfig` sets active connections,
+`stop(wait_ms)`, `stop_gracefully(grace_ms, wait_ms)`, and `stats`.
+`ConcurrentServerConfig` sets active connections,
 fixed handler workers, pending handler slots and per-session deadlines. It also
 accepts `max_reserved_message_bytes`. Each admitted slot reserves the sum of
 the Vix decoded-request and serialized-response ceilings. Zero derives the
@@ -122,6 +123,13 @@ config.max_reserved_message_bytes = 4 *
     (config.limits.total_decoded_message_bytes +
      config.limits.serialized_message_bytes); // Admit at most four sessions.
 ```
+
+`keep_alive` opts into serial HTTP/1.1 reuse on both HTTP and HTTPS. The
+default remains one exchange per connection. `max_requests_per_connection`
+and `idle_timeout_ms` bound reuse. An idle persistent connection holds one
+connection slot but no handler slot; request counts are separate from
+connection counts in `ServerStats`. Buffered request and response bodies
+retain the current 64 KiB Vix public limit.
 
 This is reserved logical capacity, not allocated memory or a process RSS
 limit. Vix HTTP validates configured message sizes and header counts; Rix
@@ -142,7 +150,11 @@ owned by the handler work item and responses remain owned through network
 completion.
 
 `stop(wait_ms)` cancels active network operations, including pending TLS
-handshakes, and stops accepting. It
+handshakes, and stops accepting. `stop_gracefully` closes admission, permits
+active work to complete during its bounded grace period, then requests
+cancellation. Idle persistent sessions cannot extend the drain indefinitely.
+An active exchange may finish during grace; a new exchange does not start.
+The stop operation
 returns `shutdown_incomplete` when accepted handlers have not retired within
 the wait budget; the server remains alive and the caller may retry. Running
 C++ handlers are only cooperatively cancellable. The calling thread of

@@ -53,7 +53,8 @@ def main():
             "-out", str(cert)])
 
     def spawn(https=False, max_active=4, workers=2, pending=2,
-              deadline=2000, stop_wait=3000, message_budget=None):
+              deadline=2000, stop_wait=3000, message_budget=None,
+              keep_alive=None):
         target = "https_multi_example" if https else "http_multi_example"
         values = ["0", str(max_active), str(workers), str(pending),
                   str(deadline), str(stop_wait)]
@@ -61,6 +62,8 @@ def main():
             values += [str(cert), str(key)]
         if message_budget is not None:
             values.append(str(message_budget))
+        if keep_alive is not None:
+            values.append(f"--keep-alive={keep_alive[0]},{keep_alive[1]}")
         proc = subprocess.Popen([args.vix, "run", target, *mode, "--", *values],
                                 cwd=root, env=env, text=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -118,6 +121,39 @@ def main():
     def check_ok(result, expected):
         assert result["status"] == 0 and result["body"] == expected, result
 
+    def raw_peer(port, https):
+        peer = socket.create_connection(("127.0.0.1", port), timeout=2)
+        peer.settimeout(3)
+        if https:
+            peer = ssl.create_default_context(cafile=str(cert)).wrap_socket(
+                peer, server_hostname="localhost")
+        return peer
+
+    def read_http_response(reader):
+        status = reader.readline(8192)
+        assert status == b"HTTP/1.1 200 OK\r\n", status
+        headers = {}
+        for _ in range(100):
+            line = reader.readline(8192)
+            if line == b"\r\n":
+                break
+            name, separator, value = line.partition(b":")
+            assert separator and line.endswith(b"\r\n"), line
+            headers[name.lower()] = value.strip().lower()
+        else:
+            raise AssertionError("response headers exceeded test bound")
+        length = int(headers[b"content-length"])
+        assert length <= 65536
+        chunks = []
+        remaining = length
+        while remaining:
+            chunk = reader.read(remaining)
+            assert chunk, "response ended before Content-Length"
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        body = b"".join(chunks)
+        return headers, body
+
     def resource_sample(proc):
         pending = [proc.pid]
         candidates = []
@@ -159,6 +195,12 @@ def main():
         return dict(zip(("active", "handshakes", "pending_handlers",
                          "running_handlers", "reserved", "peak_reserved",
                          "resource_rejections", "deadlines"), map(int, match.groups())))
+
+    def wait_retired(proc):
+        deadline = time.monotonic() + 3
+        while current(proc)["active"]:
+            assert time.monotonic() < deadline, "completed exchange did not retire"
+            time.sleep(0.01)
 
     try:
         # Slow network input and slow application work do not block another
@@ -521,6 +563,74 @@ def main():
         stats = finish("https-grace-expired-handshake", proc, grace_ms=50)
         stalled_handshake.close()
         assert stats["cancelled"] >= 1, stats
+
+        # Both responses must arrive in order on the same authenticated TCP
+        # connection, including when both requests arrive in one transport read.
+        for name, secure in (("http", False), ("https", True)):
+            proc, port = spawn(https=secure, keep_alive=(2, 500))
+            with raw_peer(port, secure) as peer:
+                reader = peer.makefile("rb", buffering=0)
+                peer.sendall(b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                             b"GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                first_headers, first_body = read_http_response(reader)
+                second_headers, second_body = read_http_response(reader)
+                expected = b"RIX_MULTI_SECURE_OK" if secure else b"RIX_MULTI_OK"
+                assert first_body == second_body == expected
+                assert first_headers.get(b"connection") != b"close"
+                assert second_headers.get(b"connection") == b"close"
+                assert peer.recv(1) == b""
+                reader.close()
+            wait_retired(proc)
+            stats = finish(f"{name}-persistent-pipeline", proc)
+            assert stats["accepted"] == stats["completed"] == 1, stats
+
+            proc, port = spawn(https=secure, keep_alive=(3, 500))
+            with raw_peer(port, secure) as peer:
+                reader = peer.makefile("rb", buffering=0)
+                peer.sendall(b"GET /fragment HTTP/1.1\r\nHost: local")
+                time.sleep(0.03)
+                peer.sendall(b"host\r\n\r\n")
+                _, first_body = read_http_response(reader)
+                peer.sendall(b"GET /again HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Connection: close\r\n\r\n")
+                close_headers, second_body = read_http_response(reader)
+                assert first_body == second_body == expected
+                assert close_headers.get(b"connection") == b"close"
+                reader.close()
+            wait_retired(proc)
+            stats = finish(f"{name}-persistent-fragment", proc)
+            assert stats["accepted"] == stats["completed"] == 1, stats
+
+            proc, port = spawn(https=secure, keep_alive=(3, 100))
+            with raw_peer(port, secure) as peer:
+                reader = peer.makefile("rb", buffering=0)
+                peer.sendall(b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == expected
+                peer.sendall(b"GET /slow HTTP/1.1\r\nHost: local")
+                time.sleep(0.2)
+                peer.sendall(b"host\r\nConnection: close\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == expected
+                reader.close()
+            wait_retired(proc)
+            stats = finish(f"{name}-persistent-active-request", proc)
+            assert stats["accepted"] == stats["completed"] == 1, stats
+
+            proc, port = spawn(https=secure, keep_alive=(3, 100))
+            with raw_peer(port, secure) as peer:
+                reader = peer.makefile("rb", buffering=0)
+                peer.sendall(b"GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == expected
+                time.sleep(0.2)
+                try:
+                    assert peer.recv(1) == b""
+                except ssl.SSLError:
+                    pass  # A timed-out TLS read can abort without close_notify.
+                reader.close()
+            stats = finish(f"{name}-persistent-idle-timeout", proc)
+            assert stats["deadlines"] >= 1, stats
     finally:
         for proc in live:
             if proc.poll() is None:

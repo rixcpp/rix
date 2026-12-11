@@ -55,8 +55,8 @@ namespace rix
 
   private:
     explicit HttpsConcurrentServer(std::shared_ptr<detail::ConcurrentCore<
-        vix::http::HttpsServerSession, vix::network::TcpConnection>>);
+        vix::http::PersistentServerSession, vix::network::TcpConnection>>);
     std::shared_ptr<detail::ConcurrentCore<
-        vix::http::HttpsServerSession, vix::network::TcpConnection>> core_;
+        vix::http::PersistentServerSession, vix::network::TcpConnection>> core_;
   };
 }

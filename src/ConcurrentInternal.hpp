@@ -553,97 +553,171 @@ namespace rix::detail
     {
       try
       {
-        vix::network::OperationOptions options{
-            owner->session_stop_source_.token(), slot->deadline};
-        slot->enter(Slot::Phase::Receiving);
-        auto prepared = session.receive_request(options);
-        if (!prepared)
+        std::size_t exchanges = 0;
+        for (;;)
         {
-          session.close();
-          owner->retire(slot, prepared.error());
-          co_return;
-        }
-        auto received = co_await prepared.take();
-        if (received.status() != vix::CompletionStatus::Success)
-        {
-          session.close();
-          owner->retire(slot, received.status() == vix::CompletionStatus::Cancelled
-              ? vix::Error{operation_cancelled, "session receive was cancelled"}
-              : received.error());
-          co_return;
-        }
-        auto request = received.take();
-        if (owner->cancellation_requested_.load(std::memory_order_acquire))
-        {
-          session.close();
-          owner->retire(slot, vix::Error{operation_cancelled,
-                                         "server stopped before handler submission"});
-          co_return;
-        }
-        slot->enter(Slot::Phase::HandlerQueued);
-        auto submitted = owner->handlers_.submit(
-            vix::concurrency::WorkOptions{slot->deadline},
-            [handler = owner->handler_, slot, request = std::move(request)]
-            (vix::concurrency::WorkContext &context) mutable -> vix::Result<vix::http::Response>
-            {
-              slot->handler_running();
-              struct Finished
+          if (exchanges != 0 && owner->stopping_.load(std::memory_order_acquire))
+          {
+            session.close();
+            owner->retire(slot, std::nullopt);
+            co_return;
+          }
+          const auto request_deadline = exchanges == 0
+              ? std::optional<vix::Deadline>{slot->deadline}
+              : vix::Deadline::try_after(vix::MonotonicClock::now(),
+                    vix::Duration::milliseconds(owner->config_.operation_timeout_ms));
+          if (!request_deadline)
+          {
+            session.close();
+            owner->retire(slot, vix::Error{invalid_configuration,
+                                           "cannot establish receive deadline"});
+            co_return;
+          }
+          std::optional<vix::Deadline> idle_deadline;
+          if (exchanges != 0)
+            idle_deadline = vix::Deadline::try_after(vix::MonotonicClock::now(),
+                vix::Duration::milliseconds(owner->config_.idle_timeout_ms));
+          if (exchanges != 0 && !idle_deadline)
+          {
+            session.close();
+            owner->retire(slot, vix::Error{invalid_configuration,
+                                           "cannot establish idle deadline"});
+            co_return;
+          }
+          vix::network::OperationOptions receive_options{
+              owner->session_stop_source_.token(), *request_deadline};
+          slot->enter(Slot::Phase::Receiving);
+          auto prepared = session.receive_request(receive_options, idle_deadline);
+          if (!prepared)
+          {
+            session.close();
+            owner->retire(slot, prepared.error());
+            co_return;
+          }
+          auto received = co_await prepared.take();
+          if (received.status() != vix::CompletionStatus::Success)
+          {
+            session.close();
+            if (exchanges != 0 && received.status() == vix::CompletionStatus::Failure &&
+                received.error().identity() == vix::network::peer_closed)
+              owner->retire(slot, std::nullopt);
+            else
+              owner->retire(slot, received.status() == vix::CompletionStatus::Cancelled
+                  ? vix::Error{operation_cancelled, "session receive was cancelled"}
+                  : received.error());
+            co_return;
+          }
+          auto request = received.take();
+          {
+            std::lock_guard lock(owner->mutex_);
+            ++owner->stats_.requests_received;
+          }
+          if (owner->cancellation_requested_.load(std::memory_order_acquire))
+          {
+            session.close();
+            owner->retire(slot, vix::Error{operation_cancelled,
+                                           "server stopped before handler submission"});
+            co_return;
+          }
+          const auto exchange_deadline = exchanges == 0
+              ? std::optional<vix::Deadline>{slot->deadline}
+              : vix::Deadline::try_after(vix::MonotonicClock::now(),
+                    vix::Duration::milliseconds(owner->config_.operation_timeout_ms));
+          if (!exchange_deadline)
+          {
+            session.close();
+            owner->retire(slot, vix::Error{invalid_configuration,
+                                           "cannot establish exchange deadline"});
+            co_return;
+          }
+          slot->enter(Slot::Phase::HandlerQueued);
+          auto submitted = owner->handlers_.submit(
+              vix::concurrency::WorkOptions{*exchange_deadline},
+              [handler = owner->handler_, slot, request = std::move(request)]
+              (vix::concurrency::WorkContext &context) mutable -> vix::Result<vix::http::Response>
               {
-                std::shared_ptr<Slot> owner;
-                ~Finished() { owner->handler_finished(); }
-              } finished{slot};
-              if (context.stop_requested())
-                return vix::Error{operation_cancelled, "handler was cancelled before execution"};
-              return (*handler)(request, context.cancellation_token());
-            });
-        if (!submitted)
-        {
-          owner->record_handler_rejection();
-          session.close();
-          owner->retire(slot, submitted.error());
-          co_return;
+                slot->handler_running();
+                struct Finished
+                {
+                  std::shared_ptr<Slot> owner;
+                  ~Finished() { owner->handler_finished(); }
+                } finished{slot};
+                if (context.stop_requested())
+                  return vix::Error{operation_cancelled,
+                                    "handler was cancelled before execution"};
+                return (*handler)(request, context.cancellation_token());
+              });
+          if (!submitted)
+          {
+            owner->record_handler_rejection();
+            session.close();
+            owner->retire(slot, submitted.error());
+            co_return;
+          }
+          auto work = submitted.take();
+          slot->handler_submitted();
+          {
+            std::lock_guard lock(slot->mutex);
+            slot->work = work;
+          }
+          if (owner->cancellation_requested_.load(std::memory_order_acquire))
+            (void)work.request_cancel();
+          auto handled = co_await HandlerAwaiter{std::move(work)};
+          {
+            std::lock_guard lock(slot->mutex);
+            slot->work.reset();
+          }
+          if (!handled)
+          {
+            session.close();
+            owner->retire(slot, handled.error());
+            co_return;
+          }
+          auto outcome = handled.take();
+          if (outcome.status() != vix::CompletionStatus::Success)
+          {
+            session.close();
+            owner->retire(slot, outcome.status() == vix::CompletionStatus::Cancelled
+                ? vix::Error{operation_cancelled, "handler was cancelled"}
+                : outcome.error());
+            co_return;
+          }
+          auto response = outcome.take();
+          const bool close_after = !owner->config_.keep_alive ||
+              exchanges + 1 >= owner->config_.max_requests_per_connection ||
+              owner->stopping_.load(std::memory_order_acquire);
+          vix::network::OperationOptions send_options{
+              owner->session_stop_source_.token(), *exchange_deadline};
+          slot->enter(Slot::Phase::Sending);
+          auto send = session.send_response(response, send_options, close_after);
+          if (!send)
+          {
+            session.close();
+            owner->retire(slot, send.error());
+            co_return;
+          }
+          auto sent = co_await send.take();
+          if (sent.status() != vix::CompletionStatus::Success)
+          {
+            session.close();
+            owner->retire(slot, sent.status() == vix::CompletionStatus::Cancelled
+                ? vix::Error{operation_cancelled, "session response was cancelled"}
+                : sent.error());
+            co_return;
+          }
+          {
+            std::lock_guard lock(owner->mutex_);
+            ++owner->stats_.requests_completed;
+          }
+          ++exchanges;
+          if (close_after || !session.ready_for_request() ||
+              owner->stopping_.load(std::memory_order_acquire))
+          {
+            session.close();
+            owner->retire(slot, std::nullopt);
+            co_return;
+          }
         }
-        auto work = submitted.take();
-        slot->handler_submitted();
-        {
-          std::lock_guard lock(slot->mutex);
-          slot->work = work;
-        }
-        if (owner->cancellation_requested_.load(std::memory_order_acquire))
-          (void)work.request_cancel();
-        auto handled = co_await HandlerAwaiter{std::move(work)};
-        if (!handled)
-        {
-          session.close();
-          owner->retire(slot, handled.error());
-          co_return;
-        }
-        auto outcome = handled.take();
-        if (outcome.status() != vix::CompletionStatus::Success)
-        {
-          session.close();
-          owner->retire(slot, outcome.status() == vix::CompletionStatus::Cancelled
-              ? vix::Error{operation_cancelled, "handler was cancelled"}
-              : outcome.error());
-          co_return;
-        }
-        auto response = outcome.take();
-        slot->enter(Slot::Phase::Sending);
-        auto send = session.send_response(response, options);
-        if (!send)
-        {
-          session.close();
-          owner->retire(slot, send.error());
-          co_return;
-        }
-        auto sent = co_await send.take();
-        session.close();
-        if (sent.status() == vix::CompletionStatus::Success)
-          owner->retire(slot, std::nullopt);
-        else
-          owner->retire(slot, sent.status() == vix::CompletionStatus::Cancelled
-              ? vix::Error{operation_cancelled, "session response was cancelled"}
-              : sent.error());
       }
       catch (const std::exception &exception)
       {
@@ -747,6 +821,11 @@ namespace rix::detail
       return vix::Error{invalid_configuration, "invalid connection or handler capacity"};
     if (config.operation_timeout_ms == 0 || config.operation_timeout_ms > 30000)
       return vix::Error{invalid_configuration, "operation timeout must be 1..30000 ms"};
+    if (config.idle_timeout_ms == 0 || config.idle_timeout_ms > 30000 ||
+        config.max_requests_per_connection == 0 ||
+        config.max_requests_per_connection > 10000)
+      return vix::Error{invalid_configuration,
+                        "invalid persistent-session timeout or request count"};
     auto limits = validate_message_limits(config.limits);
     if (!limits) return limits.error();
     const auto decoded = config.limits.total_decoded_message_bytes;

@@ -397,7 +397,7 @@ engineering evidence. Statuses refer to validated behavior, not just code.
 | Task | Status | Dependency and completion evidence |
 | --- | --- | --- |
 | S1 Graceful shutdown | Validated for one-exchange sessions | HTTP/HTTPS Release and ASan+UBSan workflows: 39 observations each; full TSan: 37 runtime observations; contract tests pass. Persistent and streaming shutdown cases remain dependent on S2–S3. |
-| S2 Persistent sessions | Pending | S1; Vix public HTTP/HTTPS sessions currently permit one exchange. Reuse the production parser and transport ownership; validate actual connection reuse. |
+| S2 Persistent sessions | In progress | S1; isolated Vix candidate and Rix Release and full TSan integrations each pass 45 observations, including HTTP/HTTPS pipelining, fragmentation, idle expiry and same-connection request counts. Installed SDK gate remains. |
 | S3 Streaming | Pending | S2; private Vix parser supports bounded incremental bodies, but public protocol session operations remain buffered. |
 | S4 Backpressure and budgets | Pending | S3; verify producer suspension and aggregate owned-buffer limits. |
 | S5 Protocol and lifecycle security | Pending | S2–S4; malformed framing, TLS retirement, cancellation and fully instrumented sanitizer regressions. |
@@ -408,3 +408,34 @@ The accepted Vix-only retirement TSan qualification above remains the baseline.
 The private Vix HTTP session and streaming research record contains useful
 parser and transport evidence, but it is not a public persistent-session or
 streaming implementation.
+
+## Persistent session candidate
+
+The concurrent HTTP and HTTPS servers can opt into serial HTTP/1.1 reuse with
+`ConcurrentServerConfig::keep_alive`, `max_requests_per_connection`, and
+`idle_timeout_ms`. The default remains one exchange per connection. One
+admitted connection retains one slot across requests; a completed exchange
+releases its request, response, and handler work before the next receive.
+Idle persistent connections hold no handler slot. `ServerStats` now records
+received and completed requests separately from accepted and retired
+connections. A graceful stop closes admission and prevents another exchange
+from starting; an already active exchange may complete during grace.
+
+The Vix persistent session owns parsing and framing. It preserves bytes after
+one request for the next, closes on malformed or incomplete framing, and
+serializes responses in request order. The request operation deadline applies
+to a whole request, while an optional idle deadline applies only until its
+first byte. HTTP and HTTPS share this protocol driver; HTTPS retains one
+channel for the connection and sends the existing authenticated close alert
+when Vix closes after a response. `Connection: close` and the configured
+request count end reuse. Existing one-exchange Rix and Vix APIs remain
+available. Public buffered bodies remain capped at 64 KiB; streaming and
+large transfers are future gates.
+
+The isolated Release Vix SDK candidate and directly linked Rix harness passed
+45 concurrent integration observations for HTTP and HTTPS, including actual
+same-socket pipelining, fragmented requests, idle timeout and active-request
+deadline separation. The same workflow and contract test passed with a fully
+TSan-instrumented Vix and Rix build. Vix Release CTest passed 75/75, Debug
+73/73, and ASan/UBSan 73/73. The candidate is not installed yet; native Vix
+package qualification remains open.

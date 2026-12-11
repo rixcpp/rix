@@ -21,6 +21,28 @@ namespace rix::example
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
   }
 
+  inline bool configure_keep_alive(std::string_view argument,
+                                   ConcurrentServerConfig &config)
+  {
+    if (argument == "--keep-alive")
+    {
+      config.keep_alive = true;
+      return true;
+    }
+    constexpr std::string_view prefix = "--keep-alive=";
+    if (!argument.starts_with(prefix)) return false;
+    argument.remove_prefix(prefix.size());
+    const auto comma = argument.find(',');
+    if (comma == std::string_view::npos) return false;
+    std::uint32_t requests{}, idle_ms{};
+    if (!number(argument.substr(0, comma), requests) ||
+        !number(argument.substr(comma + 1), idle_ms)) return false;
+    config.keep_alive = true;
+    config.max_requests_per_connection = requests;
+    config.idle_timeout_ms = idle_ms;
+    return true;
+  }
+
   template <typename Server>
   int serve_until_input(Server server, std::string_view healthy,
                         std::uint32_t stop_wait_ms)
@@ -79,7 +101,9 @@ namespace rix::example
                   << " resource_rejections=" << stats.resource_limit_rejections
                   << " deadlines=" << stats.deadline_expirations
                   << " reserved=" << stats.reserved_message_bytes
-                  << " peak_reserved=" << stats.peak_reserved_message_bytes << '\n';
+                  << " peak_reserved=" << stats.peak_reserved_message_bytes
+                  << " requests_received=" << stats.requests_received
+                  << " requests_completed=" << stats.requests_completed << '\n';
       }
     });
     std::string line;

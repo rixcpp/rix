@@ -68,6 +68,9 @@ namespace rix
     // serialized-response ceilings until retirement. Zero derives the budget
     // from max_active_connections and those ceilings.
     std::size_t max_reserved_message_bytes{0};
+    bool keep_alive{false}; // Opt in; one exchange remains the default.
+    std::size_t max_requests_per_connection{100}; // 1..10000 when enabled.
+    std::uint32_t idle_timeout_ms{5000}; // Between exchanges; 1..30000.
   };
 
   enum class ServerLifecycle
@@ -89,6 +92,8 @@ namespace rix
     std::uint64_t completed{};
     std::uint64_t failed{};
     std::uint64_t cancelled{};
+    std::uint64_t requests_received{};
+    std::uint64_t requests_completed{};
     std::uint64_t accept_failures{}; // TCP admission; TLS failures count as failed.
     std::uint64_t handler_rejections{};
     std::uint64_t resource_limit_rejections{};
@@ -131,7 +136,7 @@ namespace rix
     [[nodiscard]] ServerStats stats() const;
 
   private:
-    explicit HttpConcurrentServer(std::shared_ptr<detail::ConcurrentCore<vix::http::ServerSession>>);
-    std::shared_ptr<detail::ConcurrentCore<vix::http::ServerSession>> core_;
+    explicit HttpConcurrentServer(std::shared_ptr<detail::ConcurrentCore<vix::http::PersistentServerSession>>);
+    std::shared_ptr<detail::ConcurrentCore<vix::http::PersistentServerSession>> core_;
   };
 }

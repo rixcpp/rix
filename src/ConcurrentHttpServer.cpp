@@ -6,7 +6,7 @@
 
 namespace rix
 {
-  using Core = detail::ConcurrentCore<vix::http::ServerSession>;
+  using Core = detail::ConcurrentCore<vix::http::PersistentServerSession>;
 
   HttpConcurrentServer::HttpConcurrentServer(std::shared_ptr<Core> core)
       : core_(std::move(core)) {}
@@ -14,11 +14,11 @@ namespace rix
   vix::Result<HttpConcurrentServer> HttpConcurrentServer::start(
       ConcurrentServerConfig config)
   {
-    auto created = detail::make_concurrent_core<vix::http::ServerSession>(
+    auto created = detail::make_concurrent_core<vix::http::PersistentServerSession>(
         std::move(config),
         [](vix::network::Provider &provider, vix::network::TcpListener &listener,
            vix::http::ServerOptions options)
-        { return vix::http::accept(provider, listener, std::move(options)); });
+        { return vix::http::accept_persistent(provider, listener, std::move(options)); });
     if (!created) return created.error();
     return HttpConcurrentServer{created.take()};
   }
