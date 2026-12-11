@@ -10,8 +10,9 @@ concurrency mechanisms.
 
 **Implemented:** a C++20 native Vix library with both the original sequential
 `HttpServer`/`HttpsServer` and bounded multi-connection
-`HttpConcurrentServer`/`HttpsConcurrentServer`. Each connection receives one
-request and sends at most one response. The concurrent servers use a background
+`HttpConcurrentServer`/`HttpsConcurrentServer`. By default each connection
+handles one exchange; opt-in HTTP/1.1 keep-alive processes multiple serial
+exchanges on one connection. The concurrent servers use a background
 Vix Network provider, one blocking accept caller, asynchronous Vix session
 operations, and a fixed-capacity Vix Concurrency resource for handlers.
 HTTPS accepts TCP first and uses Vix's independent authenticated handshake
@@ -23,6 +24,12 @@ closes immediately, admitted exchanges may finish during the grace period,
 and remaining work receives cooperative cancellation afterward. An incomplete
 stop retains server ownership so it can be retried. `stop()` keeps its
 immediate-cancellation behavior.
+
+The Server Core is functionally validated for the supported Linux x86-64
+scope. Installed HTTP/HTTPS integration, development sanitizers, an isolated
+fully instrumented TSan workflow and relocated Release binaries have passed.
+This is an initial qualification, not a universal production or platform
+guarantee. The architecture record gives the exact evidence and limits.
 
 **Validated:** Linux x86-64 with Vix `3.0.0-dev.010e267d`, GCC
 13.3 and external HTTP/TLS clients. Integration checks cover overlapping HTTP

@@ -1,18 +1,19 @@
 # Server Foundation architecture
 
-Status: Phase 3 resource control implemented and Release/ASan+UBSan validated,
-2026-12-11. Focused HTTPS retirement paths also passed against a consistently
-TSan-instrumented Vix SDK. The earlier mixed-instrumentation report remains
-unexplained; universal thread safety is unqualified. The Phase 1 sequential
-and Phase 2 bounded concurrent interfaces remain supported.
+Status: Server Core completed and functionally validated for the supported
+Linux x86-64 scope, 2026-12-11. Focused HTTPS retirement paths also passed
+against a consistently TSan-instrumented Vix SDK. The earlier
+mixed-instrumentation report remains unexplained; universal thread safety is
+unqualified. The sequential and bounded concurrent interfaces remain
+supported.
 
 ## Vix boundary
 
 Rix is an application infrastructure layer over Vix. Standard supplies
 `Result`, `Error`, `Completion`, cancellation and monotonic deadlines. Network
 owns sockets, listeners, operation progression and the provider lifecycle.
-HTTP owns request parsing, response framing, bounded messages and one-request
-sessions. TLS owns authenticated secure channels and OpenSSL integration.
+HTTP owns request parsing, response framing, bounded messages and serial
+persistent sessions. TLS owns authenticated secure channels and OpenSSL integration.
 HTTPS composes the official HTTP and TLS Domains. Rix supplies configuration,
 handler dispatch and server resource ownership; it implements none of those
 lower-level mechanisms itself.
@@ -397,20 +398,20 @@ engineering evidence. Statuses refer to validated behavior, not just code.
 
 | Task | Status | Dependency and completion evidence |
 | --- | --- | --- |
-| S1 Graceful shutdown | Validated for one-exchange sessions | HTTP/HTTPS Release and ASan+UBSan workflows: 39 observations each; full TSan: 37 runtime observations; contract tests pass. Persistent and streaming shutdown cases remain dependent on S2–S3. |
-| S2 Persistent sessions | In progress | S1; isolated Vix candidate and Rix Release and full TSan integrations each pass 45 observations, including HTTP/HTTPS pipelining, fragmentation, idle expiry and same-connection request counts. Installed SDK gate remains. |
-| S3 Streaming | In progress | S2; Vix public persistent sessions now expose incremental head/body and fixed/chunked response operations. Rix `serve_stream` passes isolated Release and full TSan HTTP/HTTPS integration. Native installed SDK and broader transfer regressions remain. |
-| S4 Backpressure and budgets | In progress | S3; synchronous bounded Vix operations suspend each handler worker on network pressure. Slow-reader deadline and recovery pass; all handler workers can still be occupied by slow streams, so admission rejection is the bounded saturation policy. |
-| S5 Protocol and lifecycle security | In progress | S2–S4; malformed framing and subsequent healthy requests pass in isolated Release and TSan. Broader corpus, TLS retirement and installed sanitizers remain. |
-| S6 Production qualification | Pending | S1–S5; representative Release workloads and independent deployment. |
-| S7 Server Core completion | Pending | S1–S6; consolidate public contracts, examples, package exports and remaining limits. |
+| S1 Graceful shutdown | Validated | HTTP/HTTPS Release, ASan+UBSan and full TSan cover shutdown during persistent and streaming exchanges, grace expiry and retryable incomplete shutdown. |
+| S2 Persistent sessions | Validated | S1; installed HTTP/HTTPS integration covers same-socket reuse, pipelining, fragmentation, idle expiry and request counts. |
+| S3 Streaming | Validated | S2; installed integration covers fixed and chunked 200 KiB transfers, interrupted and oversized uploads, cancellation, deadlines and reuse. Relocated binaries completed repeated 16 MiB uploads. |
+| S4 Backpressure and budgets | Validated within bounded-worker policy | S3; Network operations suspend handler workers on socket pressure, while connection and handler admission remain bounded. Slow-reader isolation and saturation recovery passed. All occupied workers cause documented handler rejection. |
+| S5 Protocol and lifecycle security | Validated for supported subset | S2–S4; malformed framing and subsequent healthy requests, TLS failure isolation and retirement passed in Release, ASan+UBSan and fully instrumented TSan workflows. Wider fuzzing and OpenSSL instrumentation remain outside this qualification. |
+| S6 Production qualification | Validated initial Linux scope | S1–S5; native Release builds completed with CMake/Ninja blocked, installed workflows passed, and relocated HTTP/HTTPS executables ran without Vix or compiler on PATH. Six representative resource runs recorded below. |
+| S7 Server Core completion | Completed for supported Linux scope | S1–S6; public interfaces, examples and package exports are documented. Broader workloads and platform qualification remain deferred. |
 
 The accepted Vix-only retirement TSan qualification above remains the baseline.
 The private Vix HTTP session and streaming research record contains useful
 parser and transport evidence, but it is not a public persistent-session or
 streaming implementation.
 
-## Persistent session candidate
+## Persistent sessions
 
 The concurrent HTTP and HTTPS servers can opt into serial HTTP/1.1 reuse with
 `ConcurrentServerConfig::keep_alive`, `max_requests_per_connection`, and
@@ -438,10 +439,9 @@ The isolated Release Vix SDK candidate and directly linked Rix harness passed
 same-socket pipelining, fragmented requests, idle timeout and active-request
 deadline separation. The same workflow and contract test passed with a fully
 TSan-instrumented Vix and Rix build. Vix Release CTest passed 75/75, Debug
-73/73, and ASan/UBSan 73/73. The candidate is not installed yet; native Vix
-package qualification remains open.
+73/73, and ASan/UBSan 73/73. Installed native qualification is recorded below.
 
-## Incremental streaming candidate and backpressure boundary
+## Incremental streaming and backpressure boundary
 
 `serve_stream(StreamingHandler)` is available on both concurrent server types.
 It keeps the existing fixed Vix Concurrency worker pool and connection
@@ -489,6 +489,50 @@ threads and six descriptors at retirement. Large-exchange times were
 client scheduling and do not establish general throughput or memory bounds.
 The exact software, hardware, workload and per-run observations are captured
 by `tests/stream_resource_experiment.py` in its JSON output.
+
+## Final Linux Server Core qualification
+
+The matching optimized Vix distribution is `3.0.0-dev.8a39632` (GNU 13.3.0,
+Linux x86-64, managed OpenSSL 3.5.9). Its Release SDK suite passed 75/75;
+the settled Debug and ASan/UBSan SDK suites passed 73/73 each. Installed Rix
+`vix test` passed the server contract. Installed external-client HTTP/HTTPS
+integration passed 24 observations; concurrent Release and development
+ASan+UBSan workflows passed 61 observations each. The isolated, consistently
+TSan-instrumented Vix and Rix integration passed 59 observations. Managed
+OpenSSL was not TSan-instrumented, and these runs do not prove universal
+thread safety. The earlier mixed-instrumentation retirement reports remain
+unexplained.
+
+Fresh native HTTP and HTTPS Release builds succeeded with `cmake` and `ninja`
+blocked on `PATH`. The installed SDK's eight component archives and two
+managed OpenSSL libraries matched the SHA-256 values in format-2 metadata.
+Relocated executables and the HTTPS runtime bundle completed six resource
+runs with neither Vix nor a compiler on `PATH`. The HTTP executable had no
+OpenSSL `DT_NEEDED`; HTTPS used a relative `$ORIGIN` runtime path to its
+copied `libssl.so.3` and `libcrypto.so.3`.
+
+The repeated workload used four connection slots, two handler workers, two
+pending handler slots, a 30 s deadline, 16 KiB chunks and a 64 MiB body
+ceiling. Each protocol ran three 16 MiB uploads followed by a 200 KiB
+response, 20 small requests and a slow-reader isolation case. The deployed
+HTTP process peaked at 4,824–4,856 KiB RSS, HTTPS at 12,372–12,440 KiB;
+each retained eight threads and six descriptors after retirement. The large
+exchange took 169–222 ms HTTP and 191–245 ms HTTPS. Small-request median
+latency per run was 2.84–3.23 ms HTTP and 3.37–4.35 ms HTTPS. CPU use during
+the measured sequence was 67–73% of one core HTTP and 72–76% HTTPS. All six
+runs ended with zero active connections, handlers and reserved bytes. These
+local loopback measurements are an initial baseline, not general throughput,
+latency or memory guarantees. The machine was an i7-8650U with eight logical
+CPUs and 16,212,868 KiB RAM, Linux 7.0.0-44-generic. Full per-run data is at
+`/tmp/rix-final-resource.json` in this qualification workspace.
+
+Deferred qualification includes broader malformed-message fuzzing, HTTP/1.0
+persistence, `Expect: 100-continue`, upgrades and CONNECT tunneling, outgoing
+trailers, managed OpenSSL TSan instrumentation, other operating systems, and
+unbounded application-owned allocations. An arbitrary noncooperative handler
+cannot be forcibly terminated; `shutdown_incomplete` preserves ownership and
+allows retry. Slow streams occupy finite handler workers until completion or
+deadline, so full worker saturation uses bounded rejection.
 
 The current protocol subset requires HTTP/1.1. Upgrade, successful CONNECT
 tunneling and request expectations (including 100-continue) are unsupported;

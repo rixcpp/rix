@@ -160,9 +160,12 @@ def main():
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=3)
-    metadata = dict(vix=subprocess.check_output(["vix", "--version"], text=True).strip(),
+    version = os.environ.get("RIX_VIX_VERSION") or subprocess.check_output(
+        ["vix", "--version"], text=True).strip()
+    metadata = dict(vix=version,
                     candidate_binaries=bool(candidate),
-                    compiler=subprocess.check_output(["g++", "--version"], text=True).splitlines()[0],
+                    compiler=os.environ.get("RIX_COMPILER_VERSION") or
+                             subprocess.check_output(["g++", "--version"], text=True).splitlines()[0],
                     kernel=os.uname().release,
                     openssl=subprocess.check_output(["openssl", "version"], text=True).strip(),
                     cpu_model=next(line.split(":", 1)[1].strip() for line in
