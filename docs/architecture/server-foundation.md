@@ -640,3 +640,14 @@ Release application example built with `cmake` and `ninja` replaced by failing
 commands. An HTTP-only `web_example` has no OpenSSL `DT_NEEDED`. These are
 functional checks within the supported Linux scope, not exhaustive protocol
 or deployment qualification.
+
+An isolated native consumer locked Rix Git commit `4df739c` and used only
+the primary `rix` export. With CMake and Ninja replaced by failing commands,
+`vix build app -r` compiled the framework and consumer, and `vix run app -r`
+printed `rix`. The materialized package contained
+`include/nlohmann/json.hpp`; `vix install --offline` reported the locked
+package up to date. The HTTP-only consumer had no OpenSSL `DT_NEEDED`. An
+unqualified `vix build -r` in this package consumer also built the Rix
+repository's example and test targets; selecting the application target
+avoided that extra work. This is a native project target-selection limitation,
+not an extra framework package or export.

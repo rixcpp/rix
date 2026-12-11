@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded external-client checks for Rix's essential web layer."""
+"""Bounded external-client checks for Rix application infrastructure."""
 
 import argparse
 import http.client
@@ -137,7 +137,7 @@ try:
     process.stdin.flush()
     process.stdin.close()
     assert process.wait(timeout=10) == 0, process.stderr.read()
-    print(f"Rix essential web integration passed: {checks} exchanges")
+    print(f"Rix application integration passed: {checks} exchanges")
 finally:
     if process.poll() is None:
         process.kill()
