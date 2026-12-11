@@ -1,0 +1,571 @@
+#pragma once
+
+#include "ServerInternal.hpp"
+
+#include <vix/concurrency/ExecutionResource.hpp>
+#include <vix/network/Errors.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <coroutine>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace rix::detail
+{
+  using AcceptorOptions = vix::http::ServerOptions;
+
+  struct Detached
+  {
+    struct promise_type
+    {
+      Detached get_return_object() const noexcept { return {}; }
+      std::suspend_never initial_suspend() const noexcept { return {}; }
+      std::suspend_never final_suspend() const noexcept { return {}; }
+      void return_void() const noexcept {}
+      void unhandled_exception() const noexcept { std::terminate(); }
+    };
+  };
+
+  // A Vix notification resumes only after the awaiter has installed its
+  // registration. The shared gate handles completion during await_suspend.
+  class HandlerAwaiter
+  {
+  public:
+    explicit HandlerAwaiter(vix::concurrency::WorkHandle<vix::http::Response> work)
+        : work_(std::move(work)), gate_(std::make_shared<Gate>()) {}
+
+    bool await_ready() const noexcept { return work_.ready(); }
+
+    bool await_suspend(std::coroutine_handle<> continuation)
+    {
+      auto gate = gate_;
+      auto subscribed = work_.on_ready([gate]
+      {
+        std::coroutine_handle<> ready;
+        {
+          std::lock_guard lock(gate->mutex);
+          gate->completed = true;
+          ready = gate->committed ? gate->continuation : std::coroutine_handle<>{};
+        }
+        if (ready) ready.resume();
+      });
+      if (!subscribed)
+      {
+        registration_error_.emplace(subscribed.error());
+        return false;
+      }
+      auto subscription = subscribed.take();
+      if (subscription.already_ready()) return false;
+      auto registration = subscription.take_registration();
+      if (!registration)
+      {
+        registration_error_.emplace(registration.error());
+        return false;
+      }
+      registration_.emplace(registration.take());
+      bool suspend = false;
+      {
+        std::lock_guard lock(gate->mutex);
+        if (!gate->completed)
+        {
+          gate->continuation = continuation;
+          gate->committed = true;
+          suspend = true;
+        }
+      }
+      return suspend;
+    }
+
+    vix::Result<vix::Completion<vix::http::Response>> await_resume()
+    {
+      if (registration_error_) return *registration_error_;
+      return work_.take_completion();
+    }
+
+  private:
+    struct Gate
+    {
+      std::mutex mutex;
+      std::coroutine_handle<> continuation{};
+      bool committed{};
+      bool completed{};
+    };
+    vix::concurrency::WorkHandle<vix::http::Response> work_;
+    std::shared_ptr<Gate> gate_;
+    std::optional<vix::concurrency::NotificationRegistration> registration_;
+    std::optional<vix::Error> registration_error_;
+  };
+
+  template <typename Session>
+  class ConcurrentCore final : public std::enable_shared_from_this<ConcurrentCore<Session>>
+  {
+  public:
+    using Acceptor = std::function<vix::Result<vix::network::Operation<Session>>(
+        vix::network::Provider &, vix::network::TcpListener &, AcceptorOptions)>;
+
+    ConcurrentCore(ConcurrentServerConfig config, vix::network::Provider &&provider,
+                   vix::network::TcpListener &&listener,
+                   vix::concurrency::ExecutionResource &&handlers, Acceptor acceptor)
+        : config_(std::move(config)), provider_(std::move(provider)),
+          listener_(std::move(listener)), handlers_(std::move(handlers)),
+          acceptor_(std::move(acceptor)) {}
+
+    ~ConcurrentCore()
+    {
+      // The serve() frame retains this object until all sessions have retired.
+      if (!cleanup_started_) (void)close_resources();
+    }
+
+    vix::Result<vix::network::Endpoint> local_endpoint() const
+    {
+      {
+        std::lock_guard lock(mutex_);
+        if (finished_) return vix::Error{server_stopped, "server is closed"};
+      }
+      return listener_.local_endpoint();
+    }
+
+    ServerStats stats() const
+    {
+      std::lock_guard lock(mutex_);
+      return stats_;
+    }
+
+    void request_stop() noexcept
+    {
+      stopping_.store(true, std::memory_order_release);
+      (void)stop_source_.request_cancel();
+      // WorkHandle cancellation is cooperative. Copy bounded slot ownership
+      // outside the core lock: callbacks may retire slots synchronously.
+      try
+      {
+        std::vector<std::shared_ptr<Slot>> active;
+        {
+          std::lock_guard lock(mutex_);
+          active.reserve(slots_.size());
+          for (const auto &[id, slot] : slots_) active.push_back(slot);
+        }
+        for (const auto &slot : active)
+        {
+          std::optional<vix::concurrency::WorkHandle<vix::http::Response>> work;
+          {
+            std::lock_guard lock(slot->mutex);
+            work = slot->work;
+          }
+          if (work) (void)work->request_cancel();
+        }
+      }
+      catch (...)
+      {
+        // Network cancellation still retires active I/O. A handler that was
+        // already running must finish before resource shutdown in any case.
+      }
+      changed_.notify_all();
+    }
+
+    vix::Result<void> stop(std::uint32_t wait_ms)
+    {
+      request_stop();
+      bool cleanup_idle = false;
+      {
+        std::lock_guard lock(mutex_);
+        if (!started_ && !cleanup_started_)
+        {
+          cleanup_started_ = true;
+          cleanup_idle = true;
+        }
+      }
+      if (cleanup_idle)
+      {
+        auto error = close_resources();
+        {
+          std::lock_guard lock(mutex_);
+          terminal_error_ = std::move(error);
+          finished_ = true;
+        }
+        changed_.notify_all();
+      }
+      std::unique_lock lock(mutex_);
+      if (!changed_.wait_for(lock, std::chrono::milliseconds(wait_ms),
+                             [this] { return finished_; }))
+        return vix::Error{shutdown_incomplete,
+                          "server shutdown is still waiting for accepted handlers"};
+      if (terminal_error_) return *terminal_error_;
+      return vix::Result<void>::success();
+    }
+
+    vix::Result<ServerStats> serve(ConcurrentHandler handler)
+    {
+      if (!handler) return vix::Error{invalid_handler, "server handler is empty"};
+      std::shared_ptr<const ConcurrentHandler> owned;
+      try { owned = std::make_shared<const ConcurrentHandler>(std::move(handler)); }
+      catch (...) { return vix::Error{vix::network::resource_exhausted,
+                                     "cannot allocate server handler"}; }
+      {
+        std::lock_guard lock(mutex_);
+        if (started_) return vix::Error{server_already_running, "server can serve only once"};
+        if (stopping_.load(std::memory_order_acquire) || cleanup_started_)
+          return vix::Error{server_stopped, "server is stopping"};
+        started_ = true;
+        handler_ = std::move(owned);
+      }
+
+      std::optional<vix::Error> fatal;
+      for (;;)
+      {
+        {
+          std::unique_lock lock(mutex_);
+          changed_.wait(lock, [this]
+          {
+            return stopping_.load(std::memory_order_acquire) ||
+                   slots_.size() < config_.max_active_connections;
+          });
+          if (stopping_.load(std::memory_order_acquire)) break;
+        }
+        AcceptorOptions options;
+        options.operation.cancellation = stop_source_.token();
+        options.limits = config_.limits;
+        auto prepared = acceptor_(provider_, listener_, std::move(options));
+        if (!prepared)
+        {
+          fatal = prepared.error();
+          break;
+        }
+        auto observed = vix::network::run(provider_, prepared.take());
+        if (!observed)
+        {
+          fatal = observed.error();
+          break;
+        }
+        auto completion = observed.take();
+        if (completion.status() == vix::CompletionStatus::Cancelled)
+        {
+          if (stopping_.load(std::memory_order_acquire)) break;
+          fatal = vix::Error{operation_cancelled,
+                             "accept was cancelled without server stop"};
+          break;
+        }
+        if (completion.status() == vix::CompletionStatus::Failure)
+        {
+          record_accept_failure(completion.error());
+          if (stopping_.load(std::memory_order_acquire)) break;
+          const auto identity = completion.error().identity();
+          if (identity == vix::network::provider_stopped ||
+              identity == vix::network::operation_in_progress ||
+              identity == vix::network::resource_exhausted)
+          {
+            fatal = completion.error();
+            break;
+          }
+          // A malformed TLS peer must not stop other clients. A short wait
+          // prevents a persistent platform error from spinning this loop.
+          std::unique_lock lock(mutex_);
+          changed_.wait_for(lock, std::chrono::milliseconds(10), [this]
+          { return stopping_.load(std::memory_order_acquire); });
+          continue;
+        }
+        auto session = completion.take();
+        if (stopping_.load(std::memory_order_acquire))
+        {
+          session.close();
+          break;
+        }
+        auto deadline = vix::Deadline::try_after(vix::MonotonicClock::now(),
+            vix::Duration::milliseconds(config_.operation_timeout_ms));
+        if (!deadline)
+        {
+          session.close();
+          fatal = vix::Error{invalid_configuration, "cannot establish session deadline"};
+          break;
+        }
+        std::shared_ptr<Slot> slot;
+        try { slot = std::make_shared<Slot>(next_id_++, *deadline); }
+        catch (...)
+        {
+          session.close();
+          fatal = vix::Error{vix::network::resource_exhausted,
+                             "cannot allocate accepted session"};
+          break;
+        }
+        try
+        {
+          std::lock_guard lock(mutex_);
+          if (stopping_.load(std::memory_order_acquire))
+          {
+            session.close();
+            break;
+          }
+          slots_.emplace(slot->id, slot);
+          ++stats_.accepted;
+          stats_.active = slots_.size();
+          stats_.peak_active = std::max(stats_.peak_active, stats_.active);
+        }
+        catch (...)
+        {
+          session.close();
+          fatal = vix::Error{vix::network::resource_exhausted,
+                             "cannot track accepted session"};
+          break;
+        }
+        try { (void)process_session(this->shared_from_this(), slot, std::move(session)); }
+        catch (...)
+        {
+          // Coroutine allocation can fail before its frame owns the session.
+          retire(slot, vix::Error{vix::network::resource_exhausted,
+                                  "cannot start accepted session"});
+        }
+      }
+
+      request_stop();
+      {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [this] { return slots_.empty(); });
+        cleanup_started_ = true;
+      }
+      auto cleanup_error = close_resources();
+      {
+        std::lock_guard lock(mutex_);
+        terminal_error_ = fatal ? std::move(fatal) : std::move(cleanup_error);
+        finished_ = true;
+      }
+      changed_.notify_all();
+      if (terminal_error_) return *terminal_error_;
+      return stats();
+    }
+
+  private:
+    struct Slot
+    {
+      enum class Phase { Accepted, Receiving, HandlerQueued, Handling, Sending, Retired };
+      Slot(std::uint64_t value, vix::Deadline limit) : id(value), deadline(limit) {}
+      std::uint64_t id;
+      vix::Deadline deadline;
+      std::mutex mutex;
+      Phase phase{Phase::Accepted};
+      std::optional<vix::concurrency::WorkHandle<vix::http::Response>> work;
+
+      void enter(Phase next)
+      {
+        std::lock_guard lock(mutex);
+        if (phase != Phase::Retired) phase = next;
+      }
+    };
+
+    static Detached process_session(std::shared_ptr<ConcurrentCore> owner,
+                                    std::shared_ptr<Slot> slot, Session session)
+    {
+      try
+      {
+        vix::network::OperationOptions options{owner->stop_source_.token(), slot->deadline};
+        slot->enter(Slot::Phase::Receiving);
+        auto prepared = session.receive_request(options);
+        if (!prepared)
+        {
+          session.close();
+          owner->retire(slot, prepared.error());
+          co_return;
+        }
+        auto received = co_await prepared.take();
+        if (received.status() != vix::CompletionStatus::Success)
+        {
+          session.close();
+          owner->retire(slot, received.status() == vix::CompletionStatus::Cancelled
+              ? vix::Error{operation_cancelled, "session receive was cancelled"}
+              : received.error());
+          co_return;
+        }
+        auto request = received.take();
+        if (owner->stopping_.load(std::memory_order_acquire))
+        {
+          session.close();
+          owner->retire(slot, vix::Error{operation_cancelled,
+                                         "server stopped before handler submission"});
+          co_return;
+        }
+        slot->enter(Slot::Phase::HandlerQueued);
+        auto submitted = owner->handlers_.submit(
+            vix::concurrency::WorkOptions{slot->deadline},
+            [handler = owner->handler_, slot, request = std::move(request)]
+            (vix::concurrency::WorkContext &context) mutable -> vix::Result<vix::http::Response>
+            {
+              slot->enter(Slot::Phase::Handling);
+              if (context.stop_requested())
+                return vix::Error{operation_cancelled, "handler was cancelled before execution"};
+              return (*handler)(request, context.cancellation_token());
+            });
+        if (!submitted)
+        {
+          owner->record_handler_rejection();
+          session.close();
+          owner->retire(slot, submitted.error());
+          co_return;
+        }
+        auto work = submitted.take();
+        {
+          std::lock_guard lock(slot->mutex);
+          slot->work = work;
+        }
+        if (owner->stopping_.load(std::memory_order_acquire))
+          (void)work.request_cancel();
+        auto handled = co_await HandlerAwaiter{std::move(work)};
+        if (!handled)
+        {
+          session.close();
+          owner->retire(slot, handled.error());
+          co_return;
+        }
+        auto outcome = handled.take();
+        if (outcome.status() != vix::CompletionStatus::Success)
+        {
+          session.close();
+          owner->retire(slot, outcome.status() == vix::CompletionStatus::Cancelled
+              ? vix::Error{operation_cancelled, "handler was cancelled"}
+              : outcome.error());
+          co_return;
+        }
+        auto response = outcome.take();
+        slot->enter(Slot::Phase::Sending);
+        auto send = session.send_response(response, options);
+        if (!send)
+        {
+          session.close();
+          owner->retire(slot, send.error());
+          co_return;
+        }
+        auto sent = co_await send.take();
+        session.close();
+        if (sent.status() == vix::CompletionStatus::Success)
+          owner->retire(slot, std::nullopt);
+        else
+          owner->retire(slot, sent.status() == vix::CompletionStatus::Cancelled
+              ? vix::Error{operation_cancelled, "session response was cancelled"}
+              : sent.error());
+      }
+      catch (const std::exception &exception)
+      {
+        session.close();
+        owner->retire(slot, vix::Error{vix::network::resource_exhausted,
+                                      exception.what()});
+      }
+      catch (...)
+      {
+        session.close();
+        owner->retire(slot, vix::Error{vix::network::resource_exhausted,
+                                      "unexpected session orchestration exception"});
+      }
+    }
+
+    void record_accept_failure(const vix::Error &error)
+    {
+      std::lock_guard lock(mutex_);
+      ++stats_.accept_failures;
+      stats_.last_error = error;
+    }
+
+    void record_handler_rejection()
+    {
+      std::lock_guard lock(mutex_);
+      ++stats_.handler_rejections;
+    }
+
+    void retire(const std::shared_ptr<Slot> &slot, std::optional<vix::Error> error)
+    {
+      {
+        std::lock_guard lock(mutex_);
+        if (slots_.erase(slot->id) == 0) return;
+        slot->enter(Slot::Phase::Retired);
+        stats_.active = slots_.size();
+        if (!error) ++stats_.completed;
+        else if (error->identity() == operation_cancelled) ++stats_.cancelled;
+        else ++stats_.failed;
+        if (error) stats_.last_error = std::move(error);
+      }
+      changed_.notify_all();
+    }
+
+    std::optional<vix::Error> close_resources()
+    {
+      std::optional<vix::Error> first;
+      auto workers = handlers_.shutdown();
+      if (!workers) first = workers.error();
+      auto listener = listener_.close();
+      if (!listener && !first) first = listener.error();
+      auto provider = provider_.shutdown();
+      if (!provider && !first) first = provider.error();
+      return first;
+    }
+
+    ConcurrentServerConfig config_;
+    vix::network::Provider provider_;
+    vix::network::TcpListener listener_;
+    vix::concurrency::ExecutionResource handlers_;
+    Acceptor acceptor_;
+    vix::CancellationSource stop_source_;
+    std::shared_ptr<const ConcurrentHandler> handler_;
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<Slot>> slots_;
+    ServerStats stats_;
+    std::optional<vix::Error> terminal_error_;
+    std::atomic<bool> stopping_{false};
+    std::uint64_t next_id_{1};
+    bool started_{};
+    bool cleanup_started_{};
+    bool finished_{};
+  };
+
+  inline vix::Result<void> validate_concurrent_config(const ConcurrentServerConfig &config)
+  {
+    if (config.max_active_connections == 0 || config.max_active_connections > 1024 ||
+        config.handler_workers == 0 || config.handler_workers > 64 ||
+        config.pending_handlers > 1024)
+      return vix::Error{invalid_configuration, "invalid connection or handler capacity"};
+    if (config.operation_timeout_ms == 0 || config.operation_timeout_ms > 30000)
+      return vix::Error{invalid_configuration, "operation timeout must be 1..30000 ms"};
+    return vix::Result<void>::success();
+  }
+
+  template <typename Session>
+  vix::Result<std::shared_ptr<ConcurrentCore<Session>>>
+  make_concurrent_core(ConcurrentServerConfig config,
+                       typename ConcurrentCore<Session>::Acceptor acceptor)
+  {
+    auto valid = validate_concurrent_config(config);
+    if (!valid) return valid.error();
+    auto handlers = vix::concurrency::ExecutionResource::create(
+        {config.handler_workers, config.pending_handlers});
+    if (!handlers) return handlers.error();
+    auto opened = open_listener(config, false);
+    if (!opened)
+    {
+      (void)handlers.value().shutdown();
+      return opened.error();
+    }
+    auto resources = opened.take();
+    try
+    {
+      return std::make_shared<ConcurrentCore<Session>>(
+          std::move(config), std::move(resources.provider),
+          std::move(resources.listener), handlers.take(), std::move(acceptor));
+    }
+    catch (...)
+    {
+      (void)resources.listener.close();
+      (void)resources.provider.shutdown();
+      (void)handlers.value().shutdown();
+      return vix::Error{vix::network::resource_exhausted,
+                        "cannot allocate concurrent server"};
+    }
+  }
+}

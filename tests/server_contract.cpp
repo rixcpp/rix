@@ -52,5 +52,24 @@ int main()
   vix::tls::TlsServerOptions bad_tls;
   auto https = rix::HttpsServer::start(invalid, bad_tls);
   CHECK(!https);
+
+  rix::ConcurrentServerConfig concurrent;
+  concurrent.max_active_connections = 0;
+  auto no_capacity = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(!no_capacity && no_capacity.error().identity() == rix::invalid_configuration);
+  concurrent.max_active_connections = 2;
+  concurrent.handler_workers = 0;
+  auto no_workers = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(!no_workers && no_workers.error().identity() == rix::invalid_configuration);
+  concurrent.handler_workers = 1;
+  auto concurrent_started = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(concurrent_started);
+  auto concurrent_server = concurrent_started.take();
+  CHECK(concurrent_server.local_endpoint());
+  CHECK(concurrent_server.stop());
+  CHECK(concurrent_server.stop());
+  CHECK(!concurrent_server.serve([](const auto &) -> vix::Result<vix::http::Response>
+    { return vix::http::Response{}; }));
+  CHECK(!concurrent_server.local_endpoint());
   return 0;
 }

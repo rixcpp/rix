@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rix/Server.hpp>
+#include <vix/http/Https.hpp>
 #include <vix/tls/TlsConfig.hpp>
 
 namespace rix
@@ -28,5 +29,29 @@ namespace rix
     ServerConfig config_;
     vix::tls::TlsServerConfig tls_;
     bool active_{true};
+  };
+
+  // HTTPS uses the same bounded session and handler ownership as HTTP.
+  class HttpsConcurrentServer final
+  {
+  public:
+    static vix::Result<HttpsConcurrentServer> start(ConcurrentServerConfig,
+                                                     vix::tls::TlsServerOptions);
+    HttpsConcurrentServer(HttpsConcurrentServer &&) noexcept = default;
+    HttpsConcurrentServer(const HttpsConcurrentServer &) = delete;
+    HttpsConcurrentServer &operator=(const HttpsConcurrentServer &) = delete;
+    HttpsConcurrentServer &operator=(HttpsConcurrentServer &&) = delete;
+    ~HttpsConcurrentServer() = default;
+
+    [[nodiscard]] vix::Result<vix::network::Endpoint> local_endpoint() const;
+    [[nodiscard]] vix::Result<ServerStats> serve(Handler);
+    [[nodiscard]] vix::Result<ServerStats> serve(ConcurrentHandler);
+    void request_stop() noexcept;
+    [[nodiscard]] vix::Result<void> stop(std::uint32_t wait_ms = 5000);
+    [[nodiscard]] ServerStats stats() const;
+
+  private:
+    explicit HttpsConcurrentServer(std::shared_ptr<detail::ConcurrentCore<vix::http::HttpsServerSession>>);
+    std::shared_ptr<detail::ConcurrentCore<vix::http::HttpsServerSession>> core_;
   };
 }

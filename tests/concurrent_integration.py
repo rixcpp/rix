@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Bounded installed-Vix multi-connection HTTP/HTTPS qualification on Linux."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--vix", default="vix")
+    parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--development", action="store_true",
+                        help="use the installed CLI's automatic development sanitizers")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    work = args.artifacts or Path(tempfile.mkdtemp(prefix="rix-concurrent-"))
+    work.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, NO_COLOR="1")
+    env.pop("VIX_NATIVE_ENGINE_PLANNER", None)
+    records = []
+    live = []
+
+    def command(name, argv, timeout=90):
+        result = subprocess.run(argv, cwd=root, env=env, text=True,
+                                capture_output=True, timeout=timeout)
+        records.append(dict(case=name, status=result.returncode,
+                            stdout=result.stdout, stderr=result.stderr))
+        assert result.returncode == 0, (name, result.stdout, result.stderr)
+        return result
+
+    mode = [] if args.development else ["-r"]
+    command("build-http-multi", [args.vix, "build", "http_multi_example", *mode])
+    command("build-https-multi", [args.vix, "build", "https_multi_example", *mode])
+    cert, key = work / "cert.pem", work / "key.pem"
+    command("fixture-certificate", ["openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-nodes", "-days", "1", "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost", "-keyout", str(key),
+            "-out", str(cert)])
+
+    def spawn(https=False, max_active=4, workers=2, pending=2,
+              deadline=2000, stop_wait=3000):
+        target = "https_multi_example" if https else "http_multi_example"
+        values = ["0", str(max_active), str(workers), str(pending),
+                  str(deadline), str(stop_wait)]
+        if https:
+            values += [str(cert), str(key)]
+        proc = subprocess.Popen([args.vix, "run", target, *mode, "--", *values],
+                                cwd=root, env=env, text=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        live.append(proc)
+        ready, _, _ = select.select([proc.stdout], [], [], 20)
+        if not ready:
+            raise AssertionError(f"{target} did not report readiness")
+        line = proc.stdout.readline().strip()
+        match = re.fullmatch(r"LISTENING ([0-9]+)", line)
+        assert match, (target, line, proc.poll())
+        return proc, int(match.group(1))
+
+    def finish(name, proc, expect_incomplete=False):
+        proc.stdin.write("stop\n")
+        proc.stdin.flush()
+        try:
+            status = proc.wait(timeout=9)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"{name} did not stop within its test deadline")
+        stdout, stderr = proc.stdout.read(), proc.stderr.read()
+        live.remove(proc)
+        match = re.search(r"STATS accepted=(\d+) completed=(\d+) failed=(\d+) "
+                          r"cancelled=(\d+) accept_failures=(\d+) "
+                          r"handler_rejections=(\d+) peak_active=(\d+)", stderr)
+        assert status == 0 and match, (name, status, stdout, stderr)
+        stats = dict(zip(("accepted", "completed", "failed", "cancelled",
+                          "accept_failures", "handler_rejections", "peak_active"),
+                         map(int, match.groups())))
+        assert ("FIRST_STOP_INCOMPLETE" in stderr) == expect_incomplete, (name, stderr)
+        records.append(dict(case=name, status=status, stats=stats,
+                            stdout=stdout, stderr=stderr))
+        return stats
+
+    def curl(port, path="/health", https=False, trusted=True, peer="localhost"):
+        url = f"{'https' if https else 'http'}://{peer if https else '127.0.0.1'}:{port}{path}"
+        argv = ["curl", "--silent", "--show-error", "--noproxy", "*",
+                "--connect-timeout", "2", "--max-time", "4"]
+        if https:
+            if trusted:
+                argv += ["--cacert", str(cert)]
+            argv += ["--resolve", f"{peer}:{port}:127.0.0.1"]
+        before = time.monotonic()
+        result = subprocess.run([*argv, url], text=True, capture_output=True,
+                                timeout=6, cwd=root, env=env)
+        return dict(status=result.returncode, body=result.stdout,
+                    error=result.stderr, seconds=round(time.monotonic() - before, 4))
+
+    def check_ok(result, expected):
+        assert result["status"] == 0 and result["body"] == expected, result
+
+    def resource_sample(proc):
+        pending = [proc.pid]
+        candidates = []
+        while pending:
+            pid = pending.pop()
+            try:
+                children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                pending.extend(map(int, children))
+                executable = Path(f"/proc/{pid}/exe").resolve().name
+                if executable in ("http_multi_example", "https_multi_example"):
+                    candidates.append(pid)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        assert len(candidates) == 1, (proc.pid, candidates)
+        pid = candidates[0]
+        status = Path(f"/proc/{pid}/status").read_text()
+        return dict(pid=pid,
+                    threads=int(re.search(r"^Threads:\s+(\d+)", status, re.M).group(1)),
+                    rss_kib=int(re.search(r"^VmRSS:\s+(\d+)", status, re.M).group(1)),
+                    descriptors=len(list(Path(f"/proc/{pid}/fd").iterdir())))
+
+    try:
+        # Slow network input and slow application work do not block another
+        # session. Failed handlers and disconnected clients stay isolated.
+        proc, port = spawn()
+        idle = resource_sample(proc)
+        slow_socket = socket.create_connection(("127.0.0.1", port), timeout=2)
+        slow_socket.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+        time.sleep(0.08)
+        active = resource_sample(proc)
+        assert active["threads"] == idle["threads"], (idle, active)
+        fast = curl(port)
+        check_ok(fast, "RIX_MULTI_OK")
+        assert fast["seconds"] < 0.5, fast
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            slow = pool.submit(curl, port, "/slow")
+            time.sleep(0.08)
+            unrelated = curl(port)
+            check_ok(unrelated, "RIX_MULTI_OK")
+            assert unrelated["seconds"] < 0.25, unrelated
+            check_ok(slow.result(timeout=5), "RIX_MULTI_OK")
+        for path in ("/fail", "/boom"):
+            failed = curl(port, path)
+            assert failed["status"] != 0, failed
+            check_ok(curl(port), "RIX_MULTI_OK")
+        slow_socket.close()
+        time.sleep(0.12)
+        check_ok(curl(port), "RIX_MULTI_OK")
+        stats = finish("http-overlap-failure-isolation", proc)
+        assert stats["peak_active"] >= 2 and stats["failed"] >= 3, stats
+        records.append(dict(case="http-resources", idle=idle, active=active,
+                            slow_handler=slow.result(), unrelated=unrelated))
+
+        # Once both accepted slots are occupied, the next connection remains
+        # queued in the OS backlog until one session retires.
+        proc, port = spawn(max_active=2, workers=1, pending=0, deadline=1500)
+        admission_idle = resource_sample(proc)
+        first = socket.create_connection(("127.0.0.1", port), timeout=2)
+        second = socket.create_connection(("127.0.0.1", port), timeout=2)
+        time.sleep(0.12)
+        admission_full = resource_sample(proc)
+        assert admission_full["threads"] == admission_idle["threads"]
+        assert admission_full["descriptors"] >= admission_idle["descriptors"] + 2
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(curl, port)
+            time.sleep(0.2)
+            assert not waiting.done(), "admission exceeded two active sessions"
+            first.close()
+            check_ok(waiting.result(timeout=4), "RIX_MULTI_OK")
+        second.close()
+        time.sleep(0.1)
+        stats = finish("http-admission-bound", proc)
+        assert stats["peak_active"] == 2, stats
+        records.append(dict(case="http-admission-resources",
+                            idle=admission_idle, full=admission_full))
+
+        # Vix Concurrency rejects work beyond the configured fixed capacity.
+        proc, port = spawn(max_active=4, workers=1, pending=0, deadline=3000)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(curl, port, "/hold")
+            time.sleep(0.12)
+            rejected = curl(port)
+            assert rejected["status"] != 0, rejected
+            check_ok(held.result(timeout=4), "RIX_MULTI_OK")
+        check_ok(curl(port), "RIX_MULTI_OK")
+        time.sleep(0.1)
+        stats = finish("http-handler-capacity", proc)
+        assert stats["handler_rejections"] >= 1, stats
+
+        # A finite read deadline retires a silent peer; stop cancels a pending
+        # accept and a running handler is never forcibly terminated.
+        proc, port = spawn(deadline=150)
+        late = socket.create_connection(("127.0.0.1", port), timeout=2)
+        time.sleep(0.35)
+        late.close()
+        check_ok(curl(port), "RIX_MULTI_OK")
+        stats = finish("http-deadline", proc)
+        assert stats["failed"] >= 1, stats
+
+        proc, _ = spawn()
+        finish("http-stop-pending-accept", proc)
+        proc, port = spawn(workers=1, pending=0, deadline=3000, stop_wait=20)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(curl, port, "/hold")
+            time.sleep(0.12)
+            stats = finish("http-stop-running-handler", proc, expect_incomplete=True)
+            held.result(timeout=4)
+        assert stats["cancelled"] >= 1, stats
+
+        proc, port = spawn(workers=1, pending=0, deadline=3000, stop_wait=1000)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cooperating = pool.submit(curl, port, "/cooperative")
+            time.sleep(0.12)
+            before = time.monotonic()
+            stats = finish("http-stop-cooperative-handler", proc)
+            assert time.monotonic() - before < 1.0
+            assert cooperating.result(timeout=3)["status"] != 0
+        assert stats["cancelled"] >= 1, stats
+
+        # HTTPS sessions also overlap after authenticated handshakes. An
+        # invalid handshake or client trust failure does not stop the server.
+        proc, port = spawn(https=True)
+        ssl_context = ssl.create_default_context(cafile=str(cert))
+        tls_socket = ssl_context.wrap_socket(socket.create_connection(("127.0.0.1", port),
+                                                               timeout=2),
+                                             server_hostname="localhost")
+        tls_socket.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+        time.sleep(0.08)
+        secure_fast = curl(port, https=True)
+        check_ok(secure_fast, "RIX_MULTI_SECURE_OK")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            slow = pool.submit(curl, port, "/slow", True)
+            time.sleep(0.08)
+            unrelated = curl(port, https=True)
+            check_ok(unrelated, "RIX_MULTI_SECURE_OK")
+            assert unrelated["seconds"] < 0.35, unrelated
+            check_ok(slow.result(timeout=5), "RIX_MULTI_SECURE_OK")
+        tls_socket.close()
+        invalid = socket.create_connection(("127.0.0.1", port), timeout=2)
+        invalid.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        invalid.close()
+        time.sleep(0.1)
+        check_ok(curl(port, https=True), "RIX_MULTI_SECURE_OK")
+        wrong = curl(port, https=True, peer="127.0.0.1")
+        assert wrong["status"] == 51, wrong
+        untrusted = curl(port, https=True, trusted=False)
+        assert untrusted["status"] == 60, untrusted
+        check_ok(curl(port, https=True), "RIX_MULTI_SECURE_OK")
+        time.sleep(0.25)
+        stats = finish("https-overlap-failure-isolation", proc)
+        assert stats["peak_active"] >= 2 and stats["accept_failures"] >= 1, stats
+        records.append(dict(case="https-latency", slow=slow.result(),
+                            unrelated=unrelated, fast=secure_fast))
+
+        proc, port = spawn(https=True, max_active=2, workers=1,
+                           pending=0, deadline=1500)
+        secure_idle = resource_sample(proc)
+        tls_first = ssl_context.wrap_socket(
+            socket.create_connection(("127.0.0.1", port), timeout=2),
+            server_hostname="localhost")
+        tls_second = ssl_context.wrap_socket(
+            socket.create_connection(("127.0.0.1", port), timeout=2),
+            server_hostname="localhost")
+        time.sleep(0.12)
+        secure_full = resource_sample(proc)
+        assert secure_full["threads"] == secure_idle["threads"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(curl, port, "/health", True)
+            time.sleep(0.2)
+            assert not waiting.done(), "HTTPS admission exceeded two active sessions"
+            tls_first.close()
+            check_ok(waiting.result(timeout=4), "RIX_MULTI_SECURE_OK")
+        tls_second.close()
+        time.sleep(0.1)
+        stats = finish("https-admission-bound", proc)
+        assert stats["peak_active"] == 2, stats
+        records.append(dict(case="https-admission-resources",
+                            idle=secure_idle, full=secure_full))
+
+        proc, port = spawn(https=True)
+        stalled_handshake = socket.create_connection(("127.0.0.1", port), timeout=2)
+        time.sleep(0.1)
+        before = time.monotonic()
+        finish("https-stop-stalled-handshake", proc)
+        assert time.monotonic() - before < 3.0
+        stalled_handshake.close()
+
+        for name, secure in (("http-repeat", False), ("https-repeat", True)):
+            for index in range(2):
+                proc, port = spawn(https=secure)
+                check_ok(curl(port, https=secure),
+                         "RIX_MULTI_SECURE_OK" if secure else "RIX_MULTI_OK")
+                time.sleep(0.1)
+                finish(f"{name}-{index}", proc)
+    finally:
+        for proc in live:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+        (work / "observations.json").write_text(json.dumps(records, indent=2))
+    print(f"Rix concurrent integration passed: {len(records)} observations; {work}")
+
+
+if __name__ == "__main__":
+    main()

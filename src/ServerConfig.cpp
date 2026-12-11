@@ -4,7 +4,8 @@
 
 namespace rix::detail
 {
-  vix::Result<ListenerBundle> open_listener(const ServerConfig &config)
+  vix::Result<ListenerBundle> open_listener(const ServerConfig &config,
+                                            bool cooperative)
   {
     if (config.bind_address.empty())
       return vix::Error{invalid_configuration, "bind address must be a numeric IP address"};
@@ -19,7 +20,8 @@ namespace rix::detail
     auto endpoint = vix::network::Endpoint::create(address.take(), config.port);
     if (!endpoint)
       return vix::Error{invalid_configuration, "invalid bind endpoint", endpoint.error()};
-    auto provider = vix::network::Provider::create_cooperative();
+    auto provider = cooperative ? vix::network::Provider::create_cooperative()
+                                : vix::network::Provider::create();
     if (!provider) return provider.error();
     auto listener = provider.value().listen(endpoint.value(),
         vix::network::ListenOptions{config.backlog});

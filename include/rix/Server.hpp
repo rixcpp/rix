@@ -6,8 +6,11 @@
 #include <vix/http/Http.hpp>
 #include <vix/network/Provider.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <string>
 
 namespace rix
@@ -16,6 +19,8 @@ namespace rix
   inline constexpr auto server_stopped = vix::ErrorIdentity::define<"rix.server">(2);
   inline constexpr auto operation_cancelled = vix::ErrorIdentity::define<"rix.server">(3);
   inline constexpr auto invalid_handler = vix::ErrorIdentity::define<"rix.server">(4);
+  inline constexpr auto shutdown_incomplete = vix::ErrorIdentity::define<"rix.server">(5);
+  inline constexpr auto server_already_running = vix::ErrorIdentity::define<"rix.server">(6);
 
   struct ServerConfig
   {
@@ -27,6 +32,8 @@ namespace rix
   };
 
   using Handler = std::function<vix::Result<vix::http::Response>(const vix::http::Request &)>;
+  using ConcurrentHandler = std::function<vix::Result<vix::http::Response>(
+      const vix::http::Request &, vix::CancellationToken)>;
 
   // Sequential and thread-affine: create, serve and close on the same thread.
   class HttpServer final
@@ -49,5 +56,52 @@ namespace rix
     vix::network::TcpListener listener_;
     ServerConfig config_;
     bool active_{true};
+  };
+
+  struct ConcurrentServerConfig : ServerConfig
+  {
+    std::size_t max_active_connections{32}; // Accepted sessions; 1..1024.
+    std::size_t handler_workers{2};         // Fixed Vix Concurrency workers; 1..64.
+    std::size_t pending_handlers{2};        // Additional bounded work slots; 0..1024.
+  };
+
+  struct ServerStats
+  {
+    std::uint64_t accepted{};
+    std::uint64_t completed{};
+    std::uint64_t failed{};
+    std::uint64_t cancelled{};
+    std::uint64_t accept_failures{};
+    std::uint64_t handler_rejections{};
+    std::size_t active{};
+    std::size_t peak_active{};
+    std::optional<vix::Error> last_error{};
+  };
+
+  namespace detail { template <typename Session> class ConcurrentCore; }
+
+  // Concurrent one-request sessions. serve() blocks its caller until stop is
+  // requested and all accepted work retires. stop() may be called by another
+  // thread; a timeout leaves the server running so the caller can retry.
+  class HttpConcurrentServer final
+  {
+  public:
+    static vix::Result<HttpConcurrentServer> start(ConcurrentServerConfig);
+    HttpConcurrentServer(HttpConcurrentServer &&) noexcept = default;
+    HttpConcurrentServer(const HttpConcurrentServer &) = delete;
+    HttpConcurrentServer &operator=(const HttpConcurrentServer &) = delete;
+    HttpConcurrentServer &operator=(HttpConcurrentServer &&) = delete;
+    ~HttpConcurrentServer() = default;
+
+    [[nodiscard]] vix::Result<vix::network::Endpoint> local_endpoint() const;
+    [[nodiscard]] vix::Result<ServerStats> serve(Handler);
+    [[nodiscard]] vix::Result<ServerStats> serve(ConcurrentHandler);
+    void request_stop() noexcept;
+    [[nodiscard]] vix::Result<void> stop(std::uint32_t wait_ms = 5000);
+    [[nodiscard]] ServerStats stats() const;
+
+  private:
+    explicit HttpConcurrentServer(std::shared_ptr<detail::ConcurrentCore<vix::http::ServerSession>>);
+    std::shared_ptr<detail::ConcurrentCore<vix::http::ServerSession>> core_;
   };
 }

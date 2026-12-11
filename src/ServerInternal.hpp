@@ -17,7 +17,8 @@ namespace rix::detail
     vix::network::TcpListener listener;
   };
 
-  [[nodiscard]] vix::Result<ListenerBundle> open_listener(const ServerConfig &);
+  [[nodiscard]] vix::Result<ListenerBundle> open_listener(const ServerConfig &,
+                                                          bool cooperative = true);
 
   [[nodiscard]] inline vix::Result<vix::network::OperationOptions>
   operation_options(const ServerConfig &config, vix::CancellationToken cancellation)

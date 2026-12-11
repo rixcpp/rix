@@ -8,30 +8,31 @@ concurrency mechanisms.
 
 ## Current maturity
 
-**Implemented:** a C++20 native Vix library with a bounded, sequential HTTP
-server and a separately linked HTTPS server. Each `serve_one` call accepts one
-connection, receives one request, calls a user handler, sends one response and
-retires the connection. The server can be called again for another connection.
-The library owns its listener and cooperative Network provider, and exposes
-explicit `close()` and cancellation. HTTPS uses Vix's authenticated TLS
-configuration and HTTP/TLS composition.
+**Implemented:** a C++20 native Vix library with both the original sequential
+`HttpServer`/`HttpsServer` and bounded multi-connection
+`HttpConcurrentServer`/`HttpsConcurrentServer`. Each connection receives one
+request and sends at most one response. The concurrent servers use a background
+Vix Network provider, one blocking accept caller, asynchronous Vix session
+operations, and a fixed-capacity Vix Concurrency resource for handlers.
+HTTPS uses Vix's authenticated TLS and HTTP composition.
 
-**Validated:** Linux x86-64 with the installed Vix
-`3.0.0-dev.57417fc5` Toolchain, GCC 13.3, and external `curl` client checks.
-The initial checks cover HTTP and HTTPS exchanges, certificate trust and peer
-name verification, occupied ports, disconnection, shutdown and repeated runs.
-They do not establish general production readiness.
+**Validated:** Linux x86-64 with installed Vix `3.0.0-dev.57417fc5`, GCC
+13.3 and external HTTP/TLS clients. Integration checks cover overlapping HTTP
+and HTTPS sessions, slow clients and handlers, admission limits, failure
+isolation, deadlines, cancellation, shutdown, repeated runs and certificate
+identity. Development ASan+UBSan and focused TSan runs passed. This is initial
+capability validation, not general production qualification.
 
-**Limited:** `serve_one` blocks its calling thread while Vix progresses the
-cooperative provider. Create, serve and close the server on the same thread.
-The exchange has a finite total deadline (default 5 seconds, maximum 30
-seconds); the listener itself stays open until `close()`. A failed handler
-returns its Vix error and the connection is retired. Handler exceptions are
-not translated into `vix::Result` errors. No persistent sessions, streaming,
-parallel accept loop or unbounded queue is exposed.
+**Limited:** the sequential `serve_one` API remains thread-affine. Concurrent
+`serve` blocks its caller; `stop` can be called from another thread and may
+return `shutdown_incomplete` while a running handler finishes. Handlers cannot
+be forcibly terminated. Vix HTTPS returns an accepted session only after its
+TLS handshake, so a stalled handshake can delay the next accept on that
+listener. No persistent sessions, streaming, routing or unbounded queue is
+exposed.
 
-**Planned:** a qualified multi-connection execution policy and the additional
-web application facilities needed by the official Vix Registry. See
+**Planned:** further interoperability, resource and shutdown qualification and
+the additional web application facilities needed by the official Vix Registry. See
 [Server architecture](docs/architecture/server-foundation.md) for the current
 contracts and remaining requirements.
 
@@ -66,9 +67,11 @@ curl --cacert server.pem --resolve localhost:8443:127.0.0.1 \
 The certificate must identify `localhost` for this request. The examples
 are for interoperability testing and are not persistent services.
 
-Run the bounded integration workflow with `python3 tests/integration.py`.
-It creates a temporary local certificate and writes detailed observations to
-its artifact directory. The HTTP library is exported as package target
+Run the bounded integration workflows with `python3 tests/integration.py` and
+`python3 tests/concurrent_integration.py`. The latter accepts `--development`
+to exercise Vix's automatic development sanitizers. Both create temporary
+local certificates and write detailed observations. The HTTP library is
+exported as package target
 `http`; the HTTPS library is exported as `https` in `vix.package.toml`.
 
 ## Server API
@@ -80,6 +83,29 @@ the numeric bind address, backlog and deadline. It reports Vix errors for
 listen failures. `serve_one` returns `vix::Result<void>`; Vix operation
 failures keep their original error identity, while Rix defines identities for
 invalid configuration, a closed server, an empty handler and cancellation.
+
+`HttpConcurrentServer` and `HttpsConcurrentServer` add `start`,
+`local_endpoint`, blocking `serve(Handler)`, `request_stop`, bounded-wait
+`stop(wait_ms)`, and `stats`. `ConcurrentServerConfig` sets active connections,
+fixed handler workers, pending handler slots and per-session deadlines.
+Accepted connections are capped; excess clients remain in the operating
+system's bounded listen backlog until capacity frees. A full handler resource
+closes the affected session and increments `handler_rejections`. Handlers may
+run concurrently and must be thread-safe; Vix Concurrency translates caught
+handler exceptions into failed completions. `ConcurrentHandler` receives a
+Vix cancellation token and may cooperate with stop and deadline requests.
+The original `Handler` form remains usable but has no token. Requests are
+owned by the handler work item and responses remain owned through network
+completion.
+
+`stop(wait_ms)` cancels active network operations and stops accepting. It
+returns `shutdown_incomplete` when accepted handlers have not retired within
+the wait budget; the server remains alive and the caller may retry. Running
+C++ handlers are only cooperatively cancellable. The calling thread of
+`serve` remains blocked until all accepted handlers retire and Vix resources
+shut down. The [multi-connection examples](examples/http_multi_server.cpp)
+show the explicit control thread; the HTTPS variant is
+[here](examples/https_multi_server.cpp).
 
 See [the HTTP example](examples/http_server.cpp) and
 [the HTTPS example](examples/https_server.cpp) for complete handlers.
