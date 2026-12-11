@@ -256,9 +256,68 @@ def main():
         check_ok(curl(port, https=True), "RIX_MULTI_SECURE_OK")
         time.sleep(0.25)
         stats = finish("https-overlap-failure-isolation", proc)
-        assert stats["peak_active"] >= 2 and stats["accept_failures"] >= 1, stats
+        assert stats["peak_active"] >= 2 and stats["failed"] >= 1, stats
         records.append(dict(case="https-latency", slow=slow.result(),
                             unrelated=unrelated, fast=secure_fast))
+
+        # A TCP peer that never sends ClientHello occupies one slot, but the
+        # listener can admit another peer and complete its HTTPS exchange.
+        proc, port = spawn(https=True, max_active=2, deadline=3000)
+        handshake_idle = resource_sample(proc)
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=2)
+        for _ in range(30):
+            handshake_pending = resource_sample(proc)
+            if handshake_pending["descriptors"] >= handshake_idle["descriptors"] + 1:
+                break
+            time.sleep(0.01)
+        assert handshake_pending["descriptors"] >= handshake_idle["descriptors"] + 1
+        responsive = curl(port, https=True)
+        check_ok(responsive, "RIX_MULTI_SECURE_OK")
+        assert responsive["seconds"] < 1.0, responsive
+        stalled.settimeout(0.05)
+        try:
+            stalled.recv(1)
+            raise AssertionError("stalled handshake retired before responsive exchange")
+        except socket.timeout:
+            pass
+        stalled.close()
+        check_ok(curl(port, https=True), "RIX_MULTI_SECURE_OK")
+        stats = finish("https-independent-handshake", proc)
+        assert stats["peak_active"] == 2 and stats["failed"] >= 1, stats
+        records.append(dict(case="https-handshake-resources",
+                            idle=handshake_idle, pending=handshake_pending,
+                            responsive=responsive))
+
+        # An incomplete TLS record keeps this handshake pending during a
+        # second exchange. Supplying its invalid payload then fails only the
+        # malformed peer and leaves the listener usable.
+        proc, port = spawn(https=True, max_active=2, deadline=3000)
+        malformed = socket.create_connection(("127.0.0.1", port), timeout=2)
+        malformed.sendall(b"\x16\x03\x03\x00\x08")
+        time.sleep(0.1)
+        overlapping = curl(port, https=True)
+        check_ok(overlapping, "RIX_MULTI_SECURE_OK")
+        assert overlapping["seconds"] < 1.0, overlapping
+        malformed.sendall(b"not-tls!")
+        malformed.close()
+        time.sleep(0.1)
+        check_ok(curl(port, https=True), "RIX_MULTI_SECURE_OK")
+        stats = finish("https-malformed-handshake-isolation", proc)
+        assert stats["peak_active"] == 2 and stats["failed"] >= 1, stats
+
+        # A pending handshake is part of capacity. One admitted slot cannot
+        # turn into an unbounded queue of handshake operations.
+        proc, port = spawn(https=True, max_active=1, deadline=3000)
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=2)
+        time.sleep(0.1)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(curl, port, "/health", True)
+            time.sleep(0.2)
+            assert not waiting.done(), "TLS handshake bypassed connection capacity"
+            stalled.close()
+            check_ok(waiting.result(timeout=4), "RIX_MULTI_SECURE_OK")
+        stats = finish("https-handshake-capacity", proc)
+        assert stats["peak_active"] == 1 and stats["failed"] >= 1, stats
 
         proc, port = spawn(https=True, max_active=2, workers=1,
                            pending=0, deadline=1500)

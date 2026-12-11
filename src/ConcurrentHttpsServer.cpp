@@ -6,7 +6,8 @@
 
 namespace rix
 {
-  using Core = detail::ConcurrentCore<vix::http::HttpsServerSession>;
+  using Core = detail::ConcurrentCore<
+      vix::http::HttpsServerSession, vix::network::TcpConnection>;
 
   HttpsConcurrentServer::HttpsConcurrentServer(std::shared_ptr<Core> core)
       : core_(std::move(core)) {}
@@ -16,13 +17,17 @@ namespace rix
   {
     auto tls = vix::tls::TlsServerConfig::create(std::move(tls_options));
     if (!tls) return tls.error();
-    auto created = detail::make_concurrent_core<vix::http::HttpsServerSession>(
+    auto created = detail::make_concurrent_core<
+        vix::http::HttpsServerSession, vix::network::TcpConnection>(
         std::move(config),
+        [](vix::network::Provider &, vix::network::TcpListener &listener,
+           vix::http::ServerOptions options)
+        { return listener.accept(std::move(options.operation)); },
         [configured = tls.take()](vix::network::Provider &provider,
-                                  vix::network::TcpListener &listener,
+                                  vix::network::TcpConnection &&connection,
                                   vix::http::ServerOptions options)
-        { return vix::http::https_accept(provider, listener, configured,
-                                         std::move(options)); });
+        { return vix::http::https_handshake(provider, std::move(connection),
+                                            configured, std::move(options)); });
     if (!created) return created.error();
     return HttpsConcurrentServer{created.take()};
   }

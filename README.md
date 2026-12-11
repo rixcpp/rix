@@ -14,9 +14,10 @@ concurrency mechanisms.
 request and sends at most one response. The concurrent servers use a background
 Vix Network provider, one blocking accept caller, asynchronous Vix session
 operations, and a fixed-capacity Vix Concurrency resource for handlers.
-HTTPS uses Vix's authenticated TLS and HTTP composition.
+HTTPS accepts TCP first and uses Vix's independent authenticated handshake
+operation. Pending handshakes consume connection capacity.
 
-**Validated:** Linux x86-64 with installed Vix `3.0.0-dev.57417fc5`, GCC
+**Validated:** Linux x86-64 with Vix `3.0.0-dev.010e267d`, GCC
 13.3 and external HTTP/TLS clients. Integration checks cover overlapping HTTP
 and HTTPS sessions, slow clients and handlers, admission limits, failure
 isolation, deadlines, cancellation, shutdown, repeated runs and certificate
@@ -26,9 +27,9 @@ capability validation, not general production qualification.
 **Limited:** the sequential `serve_one` API remains thread-affine. Concurrent
 `serve` blocks its caller; `stop` can be called from another thread and may
 return `shutdown_incomplete` while a running handler finishes. Handlers cannot
-be forcibly terminated. Vix HTTPS returns an accepted session only after its
-TLS handshake, so a stalled handshake can delay the next accept on that
-listener. No persistent sessions, streaming, routing or unbounded queue is
+be forcibly terminated. An accepted connection or pending TLS handshake
+occupies a bounded slot; excess connections wait in the configured OS listen
+backlog. No persistent sessions, streaming, routing or unbounded queue is
 exposed.
 
 **Planned:** further interoperability, resource and shutdown qualification and
@@ -98,7 +99,8 @@ The original `Handler` form remains usable but has no token. Requests are
 owned by the handler work item and responses remain owned through network
 completion.
 
-`stop(wait_ms)` cancels active network operations and stops accepting. It
+`stop(wait_ms)` cancels active network operations, including pending TLS
+handshakes, and stops accepting. It
 returns `shutdown_incomplete` when accepted handlers have not retired within
 the wait budget; the server remains alive and the caller may retry. Running
 C++ handlers are only cooperatively cancellable. The calling thread of

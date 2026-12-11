@@ -1,7 +1,7 @@
 # Server Foundation architecture
 
-Status: Phase 2 bounded multi-connection implementation and Linux validation,
-2026-12-11. The Phase 1 sequential interfaces remain supported.
+Status: Phase 2 bounded multi-connection implementation with independent HTTPS
+admission, 2026-12-11. The Phase 1 sequential interfaces remain supported.
 
 ## Vix boundary
 
@@ -14,10 +14,11 @@ HTTPS composes the official HTTP and TLS Domains. Rix supplies configuration,
 handler dispatch and server resource ownership; it implements none of those
 lower-level mechanisms itself.
 
-The installed Vix version audited here is `3.0.0-dev.57417fc5`, from the
+The initial Vix foundation audit used `3.0.0-dev.57417fc5`, from the
 `next` source branch. The public operations used are `Provider::create_cooperative`,
 `Provider::create`,
-`Provider::listen`, `http::accept`, `http::https_accept`,
+`Provider::listen`, `TcpListener::accept`, `http::accept`,
+`http::https_accept`, `http::https_handshake`,
 `ServerSession::receive_request`, `ServerSession::send_response`, and
 `network::run`. `http::accept` and `https_accept` return an outer
 `Result<Operation<Session>>`; `network::run` returns an admission `Result` and
@@ -72,24 +73,29 @@ application execution resource.
 
 **Implemented:** `HttpConcurrentServer` and `HttpsConcurrentServer` use one
 background Vix Network provider. The caller of `serve` blocks on one Vix
-HTTP/HTTPS accept operation at a time. Once a session is returned, Rix starts
+HTTP accept or TCP accept operation at a time. Once a session is returned, Rix starts
 its receive operation in a self-owned coroutine and immediately accepts the
 next connection. Network continuations progress independent sessions on Vix's
 provider. There is no Rix network event loop or thread per connection.
-The single active accept rule is preserved. `max_active_connections` caps
-accepted sessions; the accept caller waits on a condition variable at
+The single active accept rule is preserved. For HTTPS, a successful TCP accept
+immediately enters a bounded active slot. Rix moves the connection to Vix
+`https_handshake` in a separate coroutine, then resumes accepting. A pending
+handshake counts toward `max_active_connections`, and a failed handshake
+retires its slot without stopping the listener. `max_active_connections` caps
+accepted connections; the accept caller waits on a condition variable at
 capacity while the operating system's finite listen backlog holds arrivals.
 Port/backlog and HTTP message limits are inherited from the Phase 1 config.
-Each accepted slot follows `Accepted → Receiving → HandlerQueued → Handling
-→ Sending → Retired`; failures and cancellation move to `Retired` after the
+Each HTTPS slot follows `Accepted → Handshaking → Receiving → HandlerQueued
+→ Handling → Sending → Retired`; HTTP slots omit Handshaking. Failures and
+cancellation move to `Retired` after the
 current Vix operation has terminalized. The session and work handle stay
 owned through those transitions. The active-slot map is bounded by the
 configured maximum.
 
-Each accepted session has a monotonic deadline starting at session handoff.
+Each accepted connection has a monotonic deadline starting at TCP admission.
 The default is 5 seconds and the permitted range is 1–30000 ms. Vix HTTPS
-applies its own finite 30-second cap to the accept and TLS handshake before
-session handoff. The session state owns the Vix session and its operation
+applies its own finite 30-second cap to the TLS handshake. The session state
+owns the Vix session and its operation
 awaiter through terminal completion. It closes the session before retiring
 its active slot, including on peer failure, handler failure, timeout or stop.
 Vix `ServerSession::close()` and `HttpsServerSession::close()` return `void`;
@@ -118,7 +124,8 @@ The statistics are a bounded summary, not a complete per-request log.
 the shared network token. `stop(wait_ms)` waits for terminal cleanup and
 returns `shutdown_incomplete` if accepted handlers have not retired in the
 configured wait. Resources remain owned, and another `stop` may be attempted.
-The `serve` caller waits for all accepted sessions, then shuts down the Vix
+The `serve` caller waits for all accepted connections, including pending TLS
+handshakes, then shuts down the Vix
 handler resource, listener and provider in that order. Pending work may be
 cancelled before invocation; running handlers receive only a cooperative
 request and cannot be forcibly cancelled. A deadline is also a cooperative
@@ -129,43 +136,40 @@ Standard cancellation callbacks execute synchronously, so this is not a
 hard real-time shutdown guarantee. The application must keep the server
 object and its control thread alive until `serve` returns.
 
-**Vix limitation:** `http::https_accept` performs the server TLS handshake
-before returning `HttpsServerSession`. The public API has no supported way
-to turn an already accepted `TcpConnection` or `TlsChannel` into that session.
-Because one `TcpListener` permits only one active accept, Rix cannot arm the
-next HTTPS accept while a previous handshake is stalled. The isolated
-[Vix-only reproducer](../../tests/vix_https_accept_limit.cpp) held one TCP
-peer before its TLS handshake; a second authenticated client's handshake
-timed out after 0.502 s. After the first peer closed, Vix reported failed
-handshakes and a later client completed TLS 1.3. Established HTTPS sessions
-can progress concurrently, as the integration test demonstrates. A Vix API
-that separates TCP acceptance from HTTPS session creation would be needed
-to remove this admission limit. Rix does not bypass Vix's HTTP or TLS APIs.
+**Admission boundary:** `http::https_accept` remains a compatible coupled
+convenience operation. The isolated [Vix-only reproducer](../../tests/vix_https_accept_limit.cpp)
+measured a 0.502 s delay when that operation waited for a stalled handshake.
+The new `http::https_handshake` takes an already accepted TCP connection and
+returns the same authenticated session through an independent operation. Rix
+uses it after raw TCP admission. Failed negotiations and stop requests release
+their active slots. The configured cap applies to both pending handshakes and
+established sessions; excess connections remain in the finite OS listen
+backlog. Rix does not bypass Vix's HTTP or TLS APIs.
 
 ## Qualification and limits
 
-**Validated:** Linux x86-64 with installed Vix `3.0.0-dev.57417fc5`, GCC
-13.3 and its managed OpenSSL 3.5.9 SDK. `vix build` and `vix test` use the
-native Engine for this project without CMake or Ninja. The Phase 1 external
-client checks cover HTTP/HTTPS exchanges, trust, peer identity, port
-conflicts and repeated execution. Phase 2 Release and development ASan+UBSan
-integration runs each passed 21 recorded cases covering HTTP/HTTPS overlap,
-silent clients, slow handlers, admission saturation, handler capacity,
-handler exceptions, TLS handshake failure isolation, deadline expiration,
-stop during a pending accept or TLS handshake, cooperative handler cancellation
-and stop with a noncooperative running handler. HTTPS admission was verified
-at two slots. Focused TSan HTTP and HTTPS runs with overlapping clients and
-stop returned successfully without reported races. In one Release HTTP run
-with two handler workers, one active
-silent client left the thread count at 8; RSS changed from 4420 to 4508 KiB
-and open file descriptors from 6 to 7. A separate two-slot saturation run
-held thread count at 7, with RSS 4408 → 4512 KiB and file descriptors 6 → 8.
-The analogous HTTPS saturation run held 7 threads, with RSS 10524 → 11912 KiB
-and file descriptors 6 → 8.
-The observed peak in the first workload was three active connections. These
-are workload observations, not general resource bounds or
-performance claims. The HTTP executable has no OpenSSL `DT_NEEDED`; the
-HTTPS executable uses the SDK-managed SSL/Crypto libraries.
+**Validated:** Linux x86-64 with Vix `3.0.0-dev.010e267d`, GCC 13.3 and
+its managed OpenSSL 3.5.9 SDK. The native Release build and `vix test`
+succeeded with CMake and Ninja commands blocked. The Phase 1 external-client
+workflow passed 24 observations, including HTTP/HTTPS exchanges, trust, peer
+identity, port conflicts and repeated execution. Phase 2 Release and
+development ASan+UBSan workflows each passed 25 observations, including slow
+clients and handlers, bounded admission, malformed TLS isolation, deadlines,
+cancellation and shutdown. A separate focused TSan HTTPS server run completed
+one authenticated exchange beside a stalled handshake and reported no race.
+
+In the Release independent-handshake workload, the responsive HTTPS exchange
+finished in 8.5 ms while the stalled TCP peer remained connected. The earlier
+coupled `https_accept` reproducer measured 0.502 s of admission delay.
+One pending handshake changed the sampled Rix process from 8 to 8 threads,
+10,380 to 10,884 KiB RSS, and 6 to 7 descriptors. Two established sessions
+at capacity kept 7 threads and changed RSS from 10,360 to 11,884 KiB and
+descriptors from 6 to 8. With capacity one, a second client remained queued
+until the pending handshake retired; recorded peak active was one. Stop with
+a pending handshake recorded one cancellation and exited successfully. These
+are workload observations, not general resource bounds or performance claims.
+The HTTP executable has no OpenSSL `DT_NEEDED`; the HTTPS executable depends
+on SDK-managed SSL/Crypto through a relative runtime path.
 
 The reproducible checks are `vix test --verbose`,
 `python3 tests/integration.py`, `python3 tests/concurrent_integration.py`, and
@@ -173,7 +177,8 @@ The reproducible checks are `vix test --verbose`,
 script records commands, exit statuses and results in `observations.json`.
 The Vix-only HTTPS acceptance reproducer can be compiled as a standalone
 source with `vix build tests/vix_https_accept_limit.cpp -o <output>` and run
-with a certificate chain and key. No Vix source was modified in Phase 2.
+with a certificate chain and key. The new Vix public API and tests are recorded
+separately in the Vix engineering record.
 
 **Unqualified or planned:** persistent HTTP connections, streaming, full
 streaming backpressure, production concurrency and multiplatform behavior,
@@ -186,6 +191,5 @@ The Vix source branch contained outdated whole-Domain experimental labels
 in `README.md`, HTTP/TLS headers, CMake option descriptions, and SDK usage
 metadata. Those classifications were corrected in a separate Vix commit;
 the historical CMake identifiers are retained. Historical engineering
-reports remain unchanged. The installed distribution used for this Rix
-validation predates the metadata correction but provides the validated
-HTTP/HTTPS APIs and libraries.
+reports remain unchanged. The current SDK metadata identifies HTTP, TLS and
+HTTPS as integrated Domains.

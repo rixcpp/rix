@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -107,19 +108,22 @@ namespace rix::detail
     std::optional<vix::Error> registration_error_;
   };
 
-  template <typename Session>
-  class ConcurrentCore final : public std::enable_shared_from_this<ConcurrentCore<Session>>
+  template <typename Session, typename Admission>
+  class ConcurrentCore final : public std::enable_shared_from_this<ConcurrentCore<Session, Admission>>
   {
   public:
-    using Acceptor = std::function<vix::Result<vix::network::Operation<Session>>(
+    using Acceptor = std::function<vix::Result<vix::network::Operation<Admission>>(
         vix::network::Provider &, vix::network::TcpListener &, AcceptorOptions)>;
+    using Negotiator = std::function<vix::Result<vix::network::Operation<Session>>(
+        vix::network::Provider &, Admission &&, AcceptorOptions)>;
 
     ConcurrentCore(ConcurrentServerConfig config, vix::network::Provider &&provider,
                    vix::network::TcpListener &&listener,
-                   vix::concurrency::ExecutionResource &&handlers, Acceptor acceptor)
+                   vix::concurrency::ExecutionResource &&handlers, Acceptor acceptor,
+                   Negotiator negotiator)
         : config_(std::move(config)), provider_(std::move(provider)),
           listener_(std::move(listener)), handlers_(std::move(handlers)),
-          acceptor_(std::move(acceptor)) {}
+          acceptor_(std::move(acceptor)), negotiator_(std::move(negotiator)) {}
 
     ~ConcurrentCore()
     {
@@ -268,24 +272,24 @@ namespace rix::detail
             fatal = completion.error();
             break;
           }
-          // A malformed TLS peer must not stop other clients. A short wait
-          // prevents a persistent platform error from spinning this loop.
+          // An isolated accept error must not stop other clients. A short
+          // wait prevents a persistent platform error from spinning this loop.
           std::unique_lock lock(mutex_);
           changed_.wait_for(lock, std::chrono::milliseconds(10), [this]
           { return stopping_.load(std::memory_order_acquire); });
           continue;
         }
-        auto session = completion.take();
+        auto admission = completion.take();
         if (stopping_.load(std::memory_order_acquire))
         {
-          session.close();
+          (void)admission.close();
           break;
         }
         auto deadline = vix::Deadline::try_after(vix::MonotonicClock::now(),
             vix::Duration::milliseconds(config_.operation_timeout_ms));
         if (!deadline)
         {
-          session.close();
+          (void)admission.close();
           fatal = vix::Error{invalid_configuration, "cannot establish session deadline"};
           break;
         }
@@ -293,7 +297,7 @@ namespace rix::detail
         try { slot = std::make_shared<Slot>(next_id_++, *deadline); }
         catch (...)
         {
-          session.close();
+          (void)admission.close();
           fatal = vix::Error{vix::network::resource_exhausted,
                              "cannot allocate accepted session"};
           break;
@@ -303,7 +307,7 @@ namespace rix::detail
           std::lock_guard lock(mutex_);
           if (stopping_.load(std::memory_order_acquire))
           {
-            session.close();
+            (void)admission.close();
             break;
           }
           slots_.emplace(slot->id, slot);
@@ -313,15 +317,21 @@ namespace rix::detail
         }
         catch (...)
         {
-          session.close();
+          (void)admission.close();
           fatal = vix::Error{vix::network::resource_exhausted,
                              "cannot track accepted session"};
           break;
         }
-        try { (void)process_session(this->shared_from_this(), slot, std::move(session)); }
+        try
+        {
+          if constexpr (std::is_same_v<Admission, Session>)
+            (void)process_session(this->shared_from_this(), slot, std::move(admission));
+          else
+            (void)process_negotiation(this->shared_from_this(), slot, std::move(admission));
+        }
         catch (...)
         {
-          // Coroutine allocation can fail before its frame owns the session.
+          // Coroutine allocation can fail before its frame owns the connection.
           retire(slot, vix::Error{vix::network::resource_exhausted,
                                   "cannot start accepted session"});
         }
@@ -347,7 +357,7 @@ namespace rix::detail
   private:
     struct Slot
     {
-      enum class Phase { Accepted, Receiving, HandlerQueued, Handling, Sending, Retired };
+      enum class Phase { Accepted, Handshaking, Receiving, HandlerQueued, Handling, Sending, Retired };
       Slot(std::uint64_t value, vix::Deadline limit) : id(value), deadline(limit) {}
       std::uint64_t id;
       vix::Deadline deadline;
@@ -361,6 +371,55 @@ namespace rix::detail
         if (phase != Phase::Retired) phase = next;
       }
     };
+
+    static Detached process_negotiation(std::shared_ptr<ConcurrentCore> owner,
+                                        std::shared_ptr<Slot> slot, Admission connection)
+    {
+      try
+      {
+        slot->enter(Slot::Phase::Handshaking);
+        AcceptorOptions options;
+        options.operation = {owner->stop_source_.token(), slot->deadline};
+        options.limits = owner->config_.limits;
+        auto prepared = owner->negotiator_(owner->provider_, std::move(connection),
+                                            std::move(options));
+        if (!prepared)
+        {
+          (void)connection.close();
+          owner->retire(slot, prepared.error());
+          co_return;
+        }
+        auto negotiated = co_await prepared.take();
+        if (negotiated.status() != vix::CompletionStatus::Success)
+        {
+          owner->retire(slot, negotiated.status() == vix::CompletionStatus::Cancelled
+              ? vix::Error{operation_cancelled, "TLS handshake was cancelled"}
+              : negotiated.error());
+          co_return;
+        }
+        if (owner->stopping_.load(std::memory_order_acquire))
+        {
+          auto session = negotiated.take();
+          session.close();
+          owner->retire(slot, vix::Error{operation_cancelled,
+                                         "server stopped during TLS handshake"});
+          co_return;
+        }
+        (void)process_session(owner, slot, negotiated.take());
+      }
+      catch (const std::exception &exception)
+      {
+        (void)connection.close();
+        owner->retire(slot, vix::Error{vix::network::resource_exhausted,
+                                      exception.what()});
+      }
+      catch (...)
+      {
+        (void)connection.close();
+        owner->retire(slot, vix::Error{vix::network::resource_exhausted,
+                                      "unexpected TLS session orchestration exception"});
+      }
+    }
 
     static Detached process_session(std::shared_ptr<ConcurrentCore> owner,
                                     std::shared_ptr<Slot> slot, Session session)
@@ -511,6 +570,7 @@ namespace rix::detail
     vix::network::TcpListener listener_;
     vix::concurrency::ExecutionResource handlers_;
     Acceptor acceptor_;
+    Negotiator negotiator_;
     vix::CancellationSource stop_source_;
     std::shared_ptr<const ConcurrentHandler> handler_;
     mutable std::mutex mutex_;
@@ -536,10 +596,11 @@ namespace rix::detail
     return vix::Result<void>::success();
   }
 
-  template <typename Session>
-  vix::Result<std::shared_ptr<ConcurrentCore<Session>>>
+  template <typename Session, typename Admission = Session>
+  vix::Result<std::shared_ptr<ConcurrentCore<Session, Admission>>>
   make_concurrent_core(ConcurrentServerConfig config,
-                       typename ConcurrentCore<Session>::Acceptor acceptor)
+                       typename ConcurrentCore<Session, Admission>::Acceptor acceptor,
+                       typename ConcurrentCore<Session, Admission>::Negotiator negotiator = {})
   {
     auto valid = validate_concurrent_config(config);
     if (!valid) return valid.error();
@@ -555,9 +616,10 @@ namespace rix::detail
     auto resources = opened.take();
     try
     {
-      return std::make_shared<ConcurrentCore<Session>>(
+      return std::make_shared<ConcurrentCore<Session, Admission>>(
           std::move(config), std::move(resources.provider),
-          std::move(resources.listener), handlers.take(), std::move(acceptor));
+          std::move(resources.listener), handlers.take(), std::move(acceptor),
+          std::move(negotiator));
     }
     catch (...)
     {

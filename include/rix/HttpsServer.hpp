@@ -31,7 +31,8 @@ namespace rix
     bool active_{true};
   };
 
-  // HTTPS uses the same bounded session and handler ownership as HTTP.
+  // HTTPS counts accepted TCP connections during TLS negotiation and uses
+  // the same bounded session and handler ownership as HTTP afterward.
   class HttpsConcurrentServer final
   {
   public:
@@ -51,7 +52,9 @@ namespace rix
     [[nodiscard]] ServerStats stats() const;
 
   private:
-    explicit HttpsConcurrentServer(std::shared_ptr<detail::ConcurrentCore<vix::http::HttpsServerSession>>);
-    std::shared_ptr<detail::ConcurrentCore<vix::http::HttpsServerSession>> core_;
+    explicit HttpsConcurrentServer(std::shared_ptr<detail::ConcurrentCore<
+        vix::http::HttpsServerSession, vix::network::TcpConnection>>);
+    std::shared_ptr<detail::ConcurrentCore<
+        vix::http::HttpsServerSession, vix::network::TcpConnection>> core_;
   };
 }

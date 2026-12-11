@@ -60,7 +60,7 @@ namespace rix
 
   struct ConcurrentServerConfig : ServerConfig
   {
-    std::size_t max_active_connections{32}; // Accepted sessions; 1..1024.
+    std::size_t max_active_connections{32}; // Includes pending TLS handshakes; 1..1024.
     std::size_t handler_workers{2};         // Fixed Vix Concurrency workers; 1..64.
     std::size_t pending_handlers{2};        // Additional bounded work slots; 0..1024.
   };
@@ -71,14 +71,14 @@ namespace rix
     std::uint64_t completed{};
     std::uint64_t failed{};
     std::uint64_t cancelled{};
-    std::uint64_t accept_failures{};
+    std::uint64_t accept_failures{}; // TCP admission; TLS failures count as failed.
     std::uint64_t handler_rejections{};
     std::size_t active{};
     std::size_t peak_active{};
     std::optional<vix::Error> last_error{};
   };
 
-  namespace detail { template <typename Session> class ConcurrentCore; }
+  namespace detail { template <typename Session, typename Admission = Session> class ConcurrentCore; }
 
   // Concurrent one-request sessions. serve() blocks its caller until stop is
   // requested and all accepted work retires. stop() may be called by another
