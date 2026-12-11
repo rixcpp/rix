@@ -51,6 +51,13 @@ namespace rix::example
           return vix::Error{invalid_handler, "handler fixture failure"};
         vix::http::Response response;
         response.headers.push_back({"Content-Type", "text/plain"});
+        if (request.target == "/large-response" ||
+            request.target == "/oversize-response")
+        {
+          response.body.resize(request.target == "/large-response" ? 32768 : 65537,
+                               std::byte{'x'});
+          return response;
+        }
         for (char ch : healthy) response.body.push_back(static_cast<std::byte>(ch));
         return response;
       });
@@ -68,11 +75,26 @@ namespace rix::example
                   << " cancelled=" << stats.cancelled
                   << " accept_failures=" << stats.accept_failures
                   << " handler_rejections=" << stats.handler_rejections
-                  << " peak_active=" << stats.peak_active << '\n';
+                  << " peak_active=" << stats.peak_active
+                  << " resource_rejections=" << stats.resource_limit_rejections
+                  << " deadlines=" << stats.deadline_expirations
+                  << " reserved=" << stats.reserved_message_bytes
+                  << " peak_reserved=" << stats.peak_reserved_message_bytes << '\n';
       }
     });
     std::string line;
-    (void)std::getline(std::cin, line);
+    while (std::getline(std::cin, line) && line == "stats")
+    {
+      const auto stats = server.stats();
+      std::cout << "CURRENT active=" << stats.active
+                << " handshakes=" << stats.pending_tls_handshakes
+                << " pending_handlers=" << stats.pending_handlers
+                << " running_handlers=" << stats.running_handlers
+                << " reserved=" << stats.reserved_message_bytes
+                << " peak_reserved=" << stats.peak_reserved_message_bytes
+                << " resource_rejections=" << stats.resource_limit_rejections
+                << " deadlines=" << stats.deadline_expirations << std::endl;
+    }
     auto stopped = [&]() -> vix::Result<void>
     {
       auto first = server.stop(stop_wait_ms);

@@ -19,6 +19,7 @@ namespace rix::detail
 
   [[nodiscard]] vix::Result<ListenerBundle> open_listener(const ServerConfig &,
                                                           bool cooperative = true);
+  [[nodiscard]] vix::Result<void> validate_message_limits(const vix::http::Limits &);
 
   [[nodiscard]] inline vix::Result<vix::network::OperationOptions>
   operation_options(const ServerConfig &config, vix::CancellationToken cancellation)

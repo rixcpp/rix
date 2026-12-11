@@ -1,7 +1,8 @@
 # Server Foundation architecture
 
-Status: Phase 2 bounded multi-connection implementation with independent HTTPS
-admission, 2026-12-11. The Phase 1 sequential interfaces remain supported.
+Status: Phase 3 resource control implemented and Release/ASan+UBSan validated,
+2026-12-11. HTTPS TSan qualification is blocked by a Vix-only report. The
+Phase 1 sequential and Phase 2 bounded concurrent interfaces remain supported.
 
 ## Vix boundary
 
@@ -146,6 +147,103 @@ their active slots. The configured cap applies to both pending handshakes and
 established sessions; excess connections remain in the finite OS listen
 backlog. Rix does not bypass Vix's HTTP or TLS APIs.
 
+## Phase 3 resource ownership and accounting
+
+**Implemented:** `ConcurrentServerConfig.max_reserved_message_bytes` is an
+aggregate logical reservation budget. For every accepted connection,
+including a pending TLS handshake, Rix reserves
+`limits.total_decoded_message_bytes + limits.serialized_message_bytes` until
+the slot retires. Zero selects the product of this amount and
+`max_active_connections`; a smaller explicit budget lowers effective
+admission capacity to the whole number of slots that fit. A budget smaller
+than one slot is rejected. Addition and multiplication are checked before
+opening resources. No connection is accepted into a Rix slot beyond the
+calculated capacity. The OS may still hold connections in its finite listen
+backlog. The reservation is conservative capacity bookkeeping: it does not
+preallocate that memory, measure Vix's transient copies, or include TLS,
+socket, coroutine, allocator or application-handler memory. It is not a hard
+RSS limit.
+
+| Resource | Owner and enforceable control |
+| --- | --- |
+| Listener, accept and backlog | Vix Network owns one listener and one active accept; `backlog` requests a positive OS queue length. Kernel socket memory is outside Rix accounting. |
+| Accepted TCP and pending TLS | Each occupies one Rix slot and one message reservation before handshake work starts; `max_active_connections` and the message budget cap their number. |
+| HTTP parsing and response framing | Vix HTTP enforces request body, response body, line, header byte/count, trailer byte/count, decoded and serialized limits. Rix validates positive parser ceilings, Vix maximums and incompatible settings at start. |
+| Handler admission | Vix Concurrency accepts at most `handler_workers + pending_handlers` work items. The pending queue and worker count are fixed; running handler allocations are application-owned. |
+| Network operations and coroutine state | One session coroutine and its Vix operation state are owned per accepted slot. The accept operation is singular. Their exact allocated bytes are not exposed by Vix. |
+| Shutdown and cancellation | One shared Vix cancellation source and bounded active-slot map. Stop retires I/O and queued work; arbitrary running C++ handlers require cooperation. |
+
+At capacity, the accept caller waits for a free slot; an incoming client may
+remain in the OS backlog. A full handler resource or an oversized Vix HTTP
+message retires only the affected session. Rix does not attempt a synthetic
+HTTP error response after Vix has rejected parsing or serialization, because
+framing and safe transmission are not assured at that point. A failed TLS
+handshake similarly releases its slot. Resource acquisition errors from Vix
+are propagated or recorded with their original identity.
+Response size is checked by Vix when Rix calls `send_response`, after the
+application handler constructs its response. An arbitrary handler can still
+allocate beyond the configured limit; that memory is outside Rix's budget.
+The existing total
+connection deadline covers negotiation, receive, handler submission and
+send. A noncooperative running handler can outlive it; `stop(wait_ms)` may
+return `shutdown_incomplete` while preserving ownership for a later retry.
+No separate timeout configuration was needed for this one-request contract.
+
+`ServerStats` is a mutex-consistent snapshot of current/peak active slots,
+pending handshakes, pending/running handler callables and current/peak reserved
+message bytes. `resource_limit_rejections` counts Vix's authenticated
+`message_too_large`, concurrency-capacity and TLS-resource errors.
+`deadline_expirations` counts Vix network and concurrency deadline
+identities. `completed`, `failed` and `cancelled` count retired exchanges.
+An oversized header currently arrives from Vix as generic `invalid_message`;
+Rix records a failed exchange but cannot honestly label it a size rejection.
+These counters have fixed cardinality and do not retain per-client labels.
+
+The sequential servers use the same validated Vix HTTP message ceilings but
+have no aggregate connection reservation: they admit one exchange at a time.
+Vix HTTP applies the message limits; application handlers, OpenSSL and kernel
+buffers remain outside an enforceable process memory budget.
+
+### Reproducible resource observations
+
+`python3 tests/resource_experiment.py` uses optimized Release examples and
+records three runs each for HTTP and HTTPS in JSON. Each run samples idle,
+two stalled connections and post-recovery `/proc` RSS, peak RSS, threads,
+descriptors and CPU ticks; sends 20 requests including a 32 KiB request and
+32 KiB response; overlaps a slow handler with a responsive request; rejects
+an oversized response and request; then stops the server. The machine and
+Toolchain versions, configuration, latency distribution and success/rejection
+counts are recorded with the observations. RSS reflects allocator behavior,
+not the logical reservation. These small workloads do not establish a
+general memory or latency guarantee.
+
+Measured on an 8-thread Intel i7-8650U with 15.5 GiB RAM, Linux
+`7.0.0-44-generic`, GCC 13.3 and installed Vix `3.0.0-dev.010e267d`.
+Configuration: two active slots, two workers, two pending handlers, 2500 ms
+total deadline and default 524288-byte logical reservation budget. Each of
+three HTTP and three HTTPS runs held two idle peers, sent 20 sequential
+requests plus a slow/unrelated pair, rejected two oversized messages and
+stopped. The external curl/OpenSSL version and individual observations are in
+the JSON record.
+
+| Observation over three runs | HTTP | HTTPS |
+| --- | ---: | ---: |
+| Idle RSS (KiB) | 4404–4456 | 10376–10384 |
+| Two stalled peers RSS (KiB) | 4500–4532 | 11108–11208 |
+| After recovery RSS and peak RSS (KiB) | 4856–4888 | 12264–12344 |
+| Threads, idle and stalled | 8 | 8 |
+| Descriptors, idle → stalled → recovered | 6 → 8 → 6 | 6 → 8 → 6 |
+| Reservation, idle → stalled → recovered (bytes) | 0 → 524288 → 0 | 0 → 524288 → 0 |
+| 20-request latency p50 (ms) | 1.71–1.98 | 3.81–10.64 |
+| 20-request latency p95 (ms) | 2.40–2.61 | 13.60–15.23 |
+| Unrelated request during 300 ms handler (ms) | 2.33–2.40 | 11.85–12.21 |
+| Sampled CPU usage, one-core percent | 5.84–6.30 | 9.03–17.13 |
+
+Each run observed 22 successful exchanges and two message-limit rejections.
+The `/proc` CPU clock has 10 ms tick resolution, so short-run CPU percentages
+are coarse. Retained allocator memory explains why post-recovery RSS remains
+above idle even though live reservations and descriptors return to baseline.
+
 ## Qualification and limits
 
 **Validated:** Linux x86-64 with Vix `3.0.0-dev.010e267d`, GCC 13.3 and
@@ -157,6 +255,32 @@ development ASan+UBSan workflows each passed 25 observations, including slow
 clients and handlers, bounded admission, malformed TLS isolation, deadlines,
 cancellation and shutdown. A separate focused TSan HTTPS server run completed
 one authenticated exchange beside a stalled handshake and reported no race.
+
+**Phase 3 functional validation:** Release and development ASan+UBSan concurrent
+workflows each passed 32 observations with CMake and Ninja blocked, including live
+handler/handshake accounting, logical-budget saturation and recovery, and
+oversized request/header/response isolation for HTTP and HTTPS. The Phase 1
+external-client workflow again passed 24 observations; the Release
+`server_contract` executable and development `vix test` each passed. A broad
+TSan run passed 32 observations once, but a later run stopped with a race
+report during HTTPS oversized-message retirement. A Vix-only fixture then
+reported a similar race, so Phase 3 HTTPS thread-race qualification remains
+blocked. Release measurements above passed six runs. Inspecting
+the HTTP example's `DT_NEEDED` entries found no SSL or Crypto dependency.
+
+**Vix-only TSan boundary:** `tests/vix_https_tsan_retirement.cpp` uses public
+Vix HTTPS accept, receive, response and close operations only. The driver
+`python3 tests/vix_https_tsan_retirement.py --iterations 30` builds it with
+`-fsanitize=thread`, sends normal and over-limit header requests, and preserves
+the report. Against the installed Release SDK, iteration 1 returned status 66
+with a report in `OperationRecord<std::size_t>::observe_deadline` callback
+retirement versus TLS `drive_read` reference release. The Rix stress report
+also named Vix `ProviderCore::schedule_resume` and TLS shutdown. The
+installed Vix SDK itself was not built with TSan, so the report requires
+fully instrumented Vix qualification before being called a proven Vix data
+race. Rix cannot resolve or suppress it without crossing the read-only Vix
+boundary. This reproducer and its report are evidence for owner review, not
+an expected passing test.
 
 In the Release independent-handshake workload, the responsive HTTPS exchange
 finished in 8.5 ms while the stalled TCP peer remained connected. The earlier
@@ -186,6 +310,9 @@ routing, middleware, JSON, database integration, WebSocket and SSE. The
 official Vix Registry application is future work. A production server still
 needs broader load, security and shutdown qualification, plus a policy for
 application handlers that do not cooperate with stop or deadline requests.
+It also needs the Vix HTTPS TSan boundary resolved or qualified, and Vix
+would need a public header-limit error identity if Rix must count over-limit
+headers specifically rather than as generic failed exchanges.
 
 The Vix source branch contained outdated whole-Domain experimental labels
 in `README.md`, HTTP/TLS headers, CMake option descriptions, and SDK usage

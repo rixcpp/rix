@@ -28,6 +28,10 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, NO_COLOR="1")
     env.pop("VIX_NATIVE_ENGINE_PLANNER", None)
+    exports = re.findall(r'\[\[exports\]\]\s+name = "([^"]+)"\s+'
+                         r'project-target = "([^"]+)"',
+                         (root / "vix.package.toml").read_text())
+    assert exports == [("http", "rix"), ("https", "rix_https")], exports
     records = []
     live = []
 
@@ -49,12 +53,14 @@ def main():
             "-out", str(cert)])
 
     def spawn(https=False, max_active=4, workers=2, pending=2,
-              deadline=2000, stop_wait=3000):
+              deadline=2000, stop_wait=3000, message_budget=None):
         target = "https_multi_example" if https else "http_multi_example"
         values = ["0", str(max_active), str(workers), str(pending),
                   str(deadline), str(stop_wait)]
         if https:
             values += [str(cert), str(key)]
+        if message_budget is not None:
+            values.append(str(message_budget))
         proc = subprocess.Popen([args.vix, "run", target, *mode, "--", *values],
                                 cwd=root, env=env, text=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -77,16 +83,22 @@ def main():
             raise AssertionError(f"{name} did not stop within its test deadline")
         stdout, stderr = proc.stdout.read(), proc.stderr.read()
         live.remove(proc)
+        observation = dict(case=name, status=status, stdout=stdout, stderr=stderr)
+        records.append(observation)
         match = re.search(r"STATS accepted=(\d+) completed=(\d+) failed=(\d+) "
                           r"cancelled=(\d+) accept_failures=(\d+) "
-                          r"handler_rejections=(\d+) peak_active=(\d+)", stderr)
+                          r"handler_rejections=(\d+) peak_active=(\d+) "
+                          r"resource_rejections=(\d+) deadlines=(\d+) "
+                          r"reserved=(\d+) peak_reserved=(\d+)", stderr)
         assert status == 0 and match, (name, status, stdout, stderr)
         stats = dict(zip(("accepted", "completed", "failed", "cancelled",
-                          "accept_failures", "handler_rejections", "peak_active"),
+                          "accept_failures", "handler_rejections", "peak_active",
+                          "resource_rejections", "deadlines", "reserved",
+                          "peak_reserved"),
                          map(int, match.groups())))
+        assert stats["reserved"] == 0, (name, stats)
         assert ("FIRST_STOP_INCOMPLETE" in stderr) == expect_incomplete, (name, stderr)
-        records.append(dict(case=name, status=status, stats=stats,
-                            stdout=stdout, stderr=stderr))
+        observation["stats"] = stats
         return stats
 
     def curl(port, path="/health", https=False, trusted=True, peer="localhost"):
@@ -127,11 +139,34 @@ def main():
                     rss_kib=int(re.search(r"^VmRSS:\s+(\d+)", status, re.M).group(1)),
                     descriptors=len(list(Path(f"/proc/{pid}/fd").iterdir())))
 
+    def link_dependencies(pid):
+        result = subprocess.run(["readelf", "-d", f"/proc/{pid}/exe"],
+                                text=True, capture_output=True, timeout=3)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    def current(proc):
+        proc.stdin.write("stats\n")
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 2)
+        assert ready, "current statistics did not arrive"
+        line = proc.stdout.readline().strip()
+        match = re.fullmatch(
+            r"CURRENT active=(\d+) handshakes=(\d+) pending_handlers=(\d+) "
+            r"running_handlers=(\d+) reserved=(\d+) peak_reserved=(\d+) "
+            r"resource_rejections=(\d+) deadlines=(\d+)", line)
+        assert match, line
+        return dict(zip(("active", "handshakes", "pending_handlers",
+                         "running_handlers", "reserved", "peak_reserved",
+                         "resource_rejections", "deadlines"), map(int, match.groups())))
+
     try:
         # Slow network input and slow application work do not block another
         # session. Failed handlers and disconnected clients stay isolated.
         proc, port = spawn()
         idle = resource_sample(proc)
+        plain_dependencies = link_dependencies(idle["pid"])
+        assert "libssl" not in plain_dependencies and "libcrypto" not in plain_dependencies
         slow_socket = socket.create_connection(("127.0.0.1", port), timeout=2)
         slow_socket.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
         time.sleep(0.08)
@@ -194,6 +229,28 @@ def main():
         time.sleep(0.1)
         stats = finish("http-handler-capacity", proc)
         assert stats["handler_rejections"] >= 1, stats
+        assert stats["resource_rejections"] >= 1, stats
+
+        proc, port = spawn(max_active=3, workers=1, pending=1, deadline=5000)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(curl, port, "/hold")
+            time.sleep(0.1)
+            queued = pool.submit(curl, port, "/slow")
+            for _ in range(30):
+                handler_state = current(proc)
+                if handler_state["running_handlers"] == 1 and handler_state["pending_handlers"] == 1:
+                    break
+                time.sleep(0.02)
+            assert handler_state["running_handlers"] == 1 and handler_state["pending_handlers"] == 1, handler_state
+            rejected = curl(port)
+            assert rejected["status"] != 0, rejected
+            check_ok(running.result(timeout=4), "RIX_MULTI_OK")
+            check_ok(queued.result(timeout=4), "RIX_MULTI_OK")
+        assert current(proc)["running_handlers"] == 0
+        assert current(proc)["pending_handlers"] == 0
+        check_ok(curl(port), "RIX_MULTI_OK")
+        stats = finish("http-pending-handler-recovery", proc)
+        assert stats["handler_rejections"] >= 1 and stats["resource_rejections"] >= 1
 
         # A finite read deadline retires a silent peer; stop cancels a pending
         # accept and a running handler is never forcibly terminated.
@@ -204,6 +261,7 @@ def main():
         check_ok(curl(port), "RIX_MULTI_OK")
         stats = finish("http-deadline", proc)
         assert stats["failed"] >= 1, stats
+        assert stats["deadlines"] >= 1, stats
 
         proc, _ = spawn()
         finish("http-stop-pending-accept", proc)
@@ -228,6 +286,8 @@ def main():
         # HTTPS sessions also overlap after authenticated handshakes. An
         # invalid handshake or client trust failure does not stop the server.
         proc, port = spawn(https=True)
+        secure_dependencies = link_dependencies(resource_sample(proc)["pid"])
+        assert "libssl" in secure_dependencies and "libcrypto" in secure_dependencies
         ssl_context = ssl.create_default_context(cafile=str(cert))
         tls_socket = ssl_context.wrap_socket(socket.create_connection(("127.0.0.1", port),
                                                                timeout=2),
@@ -319,6 +379,68 @@ def main():
         stats = finish("https-handshake-capacity", proc)
         assert stats["peak_active"] == 1 and stats["failed"] >= 1, stats
 
+        # A budget for one slot bounds logical reservations even when the
+        # configured connection cap is larger. Retirement releases capacity.
+        for secure in (False, True):
+            proc, port = spawn(https=secure, max_active=4,
+                               message_budget=262144, deadline=3000)
+            stalled = socket.create_connection(("127.0.0.1", port), timeout=2)
+            time.sleep(0.1)
+            full = current(proc)
+            assert full["active"] == 1 and full["reserved"] == 262144, full
+            if secure:
+                assert full["handshakes"] == 1, full
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(curl, port, "/health", secure)
+                time.sleep(0.15)
+                assert not waiting.done(), "message budget did not bound admission"
+                stalled.close()
+                check_ok(waiting.result(timeout=4),
+                         "RIX_MULTI_SECURE_OK" if secure else "RIX_MULTI_OK")
+            recovered = current(proc)
+            assert recovered["active"] == 0 and recovered["reserved"] == 0, recovered
+            stats = finish("https-budget-recovery" if secure else "http-budget-recovery", proc)
+            assert stats["peak_active"] == 1 and stats["peak_reserved"] == 262144, stats
+            records.append(dict(case="https-budget" if secure else "http-budget",
+                                full=full, recovered=recovered))
+
+        # Vix rejects bodies above its configured ceiling and the server
+        # continues serving unrelated peers. Response serialization is also
+        # checked before transmission.
+        for secure in (False, True):
+            proc, port = spawn(https=secure)
+            check_ok(curl(port, "/large-response", secure), "x" * 32768)
+            too_large = curl(port, "/oversize-response", secure)
+            assert too_large["status"] != 0, too_large
+            context = ssl_context if secure else None
+            raw = socket.create_connection(("127.0.0.1", port), timeout=2)
+            if context:
+                raw = context.wrap_socket(raw, server_hostname="localhost")
+            raw.sendall(b"POST /health HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 65537\r\n\r\n")
+            raw.close()
+            raw = socket.create_connection(("127.0.0.1", port), timeout=2)
+            if context:
+                raw = context.wrap_socket(raw, server_hostname="localhost")
+            raw.sendall(b"GET /health HTTP/1.1\r\nX-Large: " + b"x" * 32769 + b"\r\n\r\n")
+            raw.close()
+            raw = socket.create_connection(("127.0.0.1", port), timeout=2)
+            if context:
+                raw = context.wrap_socket(raw, server_hostname="localhost")
+            raw.sendall(b"GET /health HTTP/1.1\r\n" +
+                        b"X-Field: 1\r\n" * 101 + b"\r\n")
+            raw.close()
+            for _ in range(100):
+                retired = current(proc)
+                if retired["active"] == 0:
+                    break
+                time.sleep(0.03)
+            assert retired["active"] == 0 and retired["reserved"] == 0, retired
+            check_ok(curl(port, https=secure),
+                     "RIX_MULTI_SECURE_OK" if secure else "RIX_MULTI_OK")
+            stats = finish("https-message-limits" if secure else "http-message-limits", proc)
+            assert stats["resource_rejections"] >= 1 and stats["failed"] >= 1, stats
+
         proc, port = spawn(https=True, max_active=2, workers=1,
                            pending=0, deadline=1500)
         secure_idle = resource_sample(proc)
@@ -364,6 +486,8 @@ def main():
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=3)
+            records.append(dict(case="unretired-process", status=proc.returncode,
+                                stdout=proc.stdout.read(), stderr=proc.stderr.read()))
         (work / "observations.json").write_text(json.dumps(records, indent=2))
     print(f"Rix concurrent integration passed: {len(records)} observations; {work}")
 

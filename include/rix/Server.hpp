@@ -63,6 +63,11 @@ namespace rix
     std::size_t max_active_connections{32}; // Includes pending TLS handshakes; 1..1024.
     std::size_t handler_workers{2};         // Fixed Vix Concurrency workers; 1..64.
     std::size_t pending_handlers{2};        // Additional bounded work slots; 0..1024.
+    // Aggregate reserved logical message capacity. Each accepted connection,
+    // including a pending TLS handshake, reserves the Vix decoded-request and
+    // serialized-response ceilings until retirement. Zero derives the budget
+    // from max_active_connections and those ceilings.
+    std::size_t max_reserved_message_bytes{0};
   };
 
   struct ServerStats
@@ -73,8 +78,16 @@ namespace rix
     std::uint64_t cancelled{};
     std::uint64_t accept_failures{}; // TCP admission; TLS failures count as failed.
     std::uint64_t handler_rejections{};
+    std::uint64_t resource_limit_rejections{};
+    std::uint64_t deadline_expirations{};
     std::size_t active{};
     std::size_t peak_active{};
+    std::size_t pending_tls_handshakes{};
+    std::size_t pending_handlers{};
+    std::size_t running_handlers{};
+    // Reserved logical capacity, not allocated bytes or process RSS.
+    std::size_t reserved_message_bytes{};
+    std::size_t peak_reserved_message_bytes{};
     std::optional<vix::Error> last_error{};
   };
 

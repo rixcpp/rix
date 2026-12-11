@@ -4,6 +4,7 @@
 
 #include <vix/concurrency/ExecutionResource.hpp>
 #include <vix/network/Errors.hpp>
+#include <vix/tls/Errors.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -120,10 +122,13 @@ namespace rix::detail
     ConcurrentCore(ConcurrentServerConfig config, vix::network::Provider &&provider,
                    vix::network::TcpListener &&listener,
                    vix::concurrency::ExecutionResource &&handlers, Acceptor acceptor,
-                   Negotiator negotiator)
+                   Negotiator negotiator, std::size_t message_reservation,
+                   std::size_t admission_capacity)
         : config_(std::move(config)), provider_(std::move(provider)),
           listener_(std::move(listener)), handlers_(std::move(handlers)),
-          acceptor_(std::move(acceptor)), negotiator_(std::move(negotiator)) {}
+          acceptor_(std::move(acceptor)), negotiator_(std::move(negotiator)),
+          message_reservation_(message_reservation),
+          admission_capacity_(admission_capacity) {}
 
     ~ConcurrentCore()
     {
@@ -143,7 +148,15 @@ namespace rix::detail
     ServerStats stats() const
     {
       std::lock_guard lock(mutex_);
-      return stats_;
+      auto snapshot = stats_;
+      for (const auto &[id, slot] : slots_)
+      {
+        const auto activity = slot->activity();
+        if (activity.handshaking) ++snapshot.pending_tls_handshakes;
+        if (activity.pending_handler) ++snapshot.pending_handlers;
+        if (activity.running_handler) ++snapshot.running_handlers;
+      }
+      return snapshot;
     }
 
     void request_stop() noexcept
@@ -233,7 +246,7 @@ namespace rix::detail
           changed_.wait(lock, [this]
           {
             return stopping_.load(std::memory_order_acquire) ||
-                   slots_.size() < config_.max_active_connections;
+                   slots_.size() < admission_capacity_;
           });
           if (stopping_.load(std::memory_order_acquire)) break;
         }
@@ -314,6 +327,9 @@ namespace rix::detail
           ++stats_.accepted;
           stats_.active = slots_.size();
           stats_.peak_active = std::max(stats_.peak_active, stats_.active);
+          stats_.reserved_message_bytes += message_reservation_;
+          stats_.peak_reserved_message_bytes = std::max(
+              stats_.peak_reserved_message_bytes, stats_.reserved_message_bytes);
         }
         catch (...)
         {
@@ -358,12 +374,50 @@ namespace rix::detail
     struct Slot
     {
       enum class Phase { Accepted, Handshaking, Receiving, HandlerQueued, Handling, Sending, Retired };
+      enum class HandlerPhase { None, Pending, Running };
+      struct Activity
+      {
+        bool handshaking{};
+        bool pending_handler{};
+        bool running_handler{};
+      };
       Slot(std::uint64_t value, vix::Deadline limit) : id(value), deadline(limit) {}
       std::uint64_t id;
       vix::Deadline deadline;
-      std::mutex mutex;
+      mutable std::mutex mutex;
       Phase phase{Phase::Accepted};
+      HandlerPhase handler_phase{HandlerPhase::None};
+      bool handler_started{};
       std::optional<vix::concurrency::WorkHandle<vix::http::Response>> work;
+
+      Activity activity() const
+      {
+        std::lock_guard lock(mutex);
+        return {phase == Phase::Handshaking,
+                handler_phase == HandlerPhase::Pending,
+                handler_phase == HandlerPhase::Running};
+      }
+
+      void handler_submitted()
+      {
+        std::lock_guard lock(mutex);
+        if (!handler_started && phase != Phase::Retired)
+          handler_phase = HandlerPhase::Pending;
+      }
+
+      void handler_running()
+      {
+        std::lock_guard lock(mutex);
+        handler_started = true;
+        handler_phase = HandlerPhase::Running;
+        if (phase != Phase::Retired) phase = Phase::Handling;
+      }
+
+      void handler_finished()
+      {
+        std::lock_guard lock(mutex);
+        handler_phase = HandlerPhase::None;
+      }
 
       void enter(Phase next)
       {
@@ -458,7 +512,12 @@ namespace rix::detail
             [handler = owner->handler_, slot, request = std::move(request)]
             (vix::concurrency::WorkContext &context) mutable -> vix::Result<vix::http::Response>
             {
-              slot->enter(Slot::Phase::Handling);
+              slot->handler_running();
+              struct Finished
+              {
+                std::shared_ptr<Slot> owner;
+                ~Finished() { owner->handler_finished(); }
+              } finished{slot};
               if (context.stop_requested())
                 return vix::Error{operation_cancelled, "handler was cancelled before execution"};
               return (*handler)(request, context.cancellation_token());
@@ -471,6 +530,7 @@ namespace rix::detail
           co_return;
         }
         auto work = submitted.take();
+        slot->handler_submitted();
         {
           std::lock_guard lock(slot->mutex);
           slot->work = work;
@@ -525,10 +585,24 @@ namespace rix::detail
       }
     }
 
+    void count_rejection_or_deadline(const vix::Error &error)
+    {
+      const auto identity = error.identity();
+      if (identity == vix::http::message_too_large ||
+          identity == vix::concurrency::errors::capacity_exhausted ||
+          identity == vix::concurrency::errors::notification_capacity_exhausted ||
+          identity == vix::tls::resource_limit)
+        ++stats_.resource_limit_rejections;
+      if (identity == vix::network::timed_out ||
+          identity == vix::concurrency::errors::deadline_expired)
+        ++stats_.deadline_expirations;
+    }
+
     void record_accept_failure(const vix::Error &error)
     {
       std::lock_guard lock(mutex_);
       ++stats_.accept_failures;
+      count_rejection_or_deadline(error);
       stats_.last_error = error;
     }
 
@@ -545,9 +619,11 @@ namespace rix::detail
         if (slots_.erase(slot->id) == 0) return;
         slot->enter(Slot::Phase::Retired);
         stats_.active = slots_.size();
+        stats_.reserved_message_bytes -= message_reservation_;
         if (!error) ++stats_.completed;
         else if (error->identity() == operation_cancelled) ++stats_.cancelled;
         else ++stats_.failed;
+        if (error) count_rejection_or_deadline(*error);
         if (error) stats_.last_error = std::move(error);
       }
       changed_.notify_all();
@@ -571,6 +647,8 @@ namespace rix::detail
     vix::concurrency::ExecutionResource handlers_;
     Acceptor acceptor_;
     Negotiator negotiator_;
+    std::size_t message_reservation_{};
+    std::size_t admission_capacity_{};
     vix::CancellationSource stop_source_;
     std::shared_ptr<const ConcurrentHandler> handler_;
     mutable std::mutex mutex_;
@@ -593,6 +671,20 @@ namespace rix::detail
       return vix::Error{invalid_configuration, "invalid connection or handler capacity"};
     if (config.operation_timeout_ms == 0 || config.operation_timeout_ms > 30000)
       return vix::Error{invalid_configuration, "operation timeout must be 1..30000 ms"};
+    auto limits = validate_message_limits(config.limits);
+    if (!limits) return limits.error();
+    const auto decoded = config.limits.total_decoded_message_bytes;
+    const auto serialized = config.limits.serialized_message_bytes;
+    if (decoded > std::numeric_limits<std::size_t>::max() - serialized)
+      return vix::Error{invalid_configuration, "message reservation overflows"};
+    const auto per_connection = decoded + serialized;
+    if (config.max_active_connections >
+        std::numeric_limits<std::size_t>::max() / per_connection)
+      return vix::Error{invalid_configuration, "aggregate message reservation overflows"};
+    if (config.max_reserved_message_bytes != 0 &&
+        config.max_reserved_message_bytes < per_connection)
+      return vix::Error{invalid_configuration,
+                        "message budget cannot reserve one connection"};
     return vix::Result<void>::success();
   }
 
@@ -604,6 +696,13 @@ namespace rix::detail
   {
     auto valid = validate_concurrent_config(config);
     if (!valid) return valid.error();
+    const auto reservation = config.limits.total_decoded_message_bytes +
+                             config.limits.serialized_message_bytes;
+    const auto budget = config.max_reserved_message_bytes == 0
+        ? config.max_active_connections * reservation
+        : config.max_reserved_message_bytes;
+    const auto admission_capacity = std::min(config.max_active_connections,
+                                             budget / reservation);
     auto handlers = vix::concurrency::ExecutionResource::create(
         {config.handler_workers, config.pending_handlers});
     if (!handlers) return handlers.error();
@@ -619,7 +718,7 @@ namespace rix::detail
       return std::make_shared<ConcurrentCore<Session, Admission>>(
           std::move(config), std::move(resources.provider),
           std::move(resources.listener), handlers.take(), std::move(acceptor),
-          std::move(negotiator));
+          std::move(negotiator), reservation, admission_capacity);
     }
     catch (...)
     {

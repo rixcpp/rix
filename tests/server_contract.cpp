@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 #define CHECK(test) do { if (!(test)) { std::fprintf(stderr, "failed: %s:%d: %s\n", __FILE__, __LINE__, #test); std::abort(); } } while (false)
 
@@ -19,6 +20,20 @@ int main()
   invalid.bind_address = "not-an-ip";
   auto no_address = rix::HttpServer::start(invalid);
   CHECK(!no_address && no_address.error().identity() == rix::invalid_configuration);
+
+  invalid.bind_address = "127.0.0.1";
+  invalid.limits.header_bytes = 0;
+  auto no_headers = rix::HttpServer::start(invalid);
+  CHECK(!no_headers && no_headers.error().identity() == rix::invalid_configuration);
+  invalid.limits.header_bytes = 32768;
+  invalid.limits.request_body_bytes = 65537;
+  auto excessive_body = rix::HttpServer::start(invalid);
+  CHECK(!excessive_body && excessive_body.error().identity() == rix::invalid_configuration);
+  invalid.limits = {};
+  invalid.limits.total_decoded_message_bytes = 1024;
+  auto incompatible = rix::HttpServer::start(invalid);
+  CHECK(!incompatible && incompatible.error().identity() == rix::invalid_configuration);
+  invalid.limits = {};
 
   invalid.bind_address = "127.0.0.1";
   auto created = rix::HttpServer::start(invalid);
@@ -62,10 +77,20 @@ int main()
   auto no_workers = rix::HttpConcurrentServer::start(concurrent);
   CHECK(!no_workers && no_workers.error().identity() == rix::invalid_configuration);
   concurrent.handler_workers = 1;
+  concurrent.limits.total_decoded_message_bytes =
+      std::numeric_limits<std::size_t>::max();
+  auto excessive_decoded = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(!excessive_decoded && excessive_decoded.error().identity() == rix::invalid_configuration);
+  concurrent.limits = {};
+  concurrent.max_reserved_message_bytes = 262143;
+  auto no_reservation = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(!no_reservation && no_reservation.error().identity() == rix::invalid_configuration);
+  concurrent.max_reserved_message_bytes = 262144;
   auto concurrent_started = rix::HttpConcurrentServer::start(concurrent);
   CHECK(concurrent_started);
   auto concurrent_server = concurrent_started.take();
   CHECK(concurrent_server.local_endpoint());
+  CHECK(concurrent_server.stats().reserved_message_bytes == 0);
   CHECK(concurrent_server.stop());
   CHECK(concurrent_server.stop());
   CHECK(!concurrent_server.serve([](const auto &) -> vix::Result<vix::http::Response>

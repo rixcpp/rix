@@ -16,13 +16,22 @@ Vix Network provider, one blocking accept caller, asynchronous Vix session
 operations, and a fixed-capacity Vix Concurrency resource for handlers.
 HTTPS accepts TCP first and uses Vix's independent authenticated handshake
 operation. Pending handshakes consume connection capacity.
+Phase 3 adds a logical message reservation budget and live resource counters.
+The budget limits accepted sessions; it is distinct from actual RSS.
 
 **Validated:** Linux x86-64 with Vix `3.0.0-dev.010e267d`, GCC
 13.3 and external HTTP/TLS clients. Integration checks cover overlapping HTTP
 and HTTPS sessions, slow clients and handlers, admission limits, failure
 isolation, deadlines, cancellation, shutdown, repeated runs and certificate
-identity. Development ASan+UBSan and focused TSan runs passed. This is initial
+identity. Development ASan+UBSan passed. Phase 3 HTTPS TSan stress produced
+a report in Vix Network/TLS; the same class of report reproduces in a
+Vix-only fixture. Thread-race qualification remains blocked. This is initial
 capability validation, not general production qualification.
+Phase 3 Release and development workflows passed 32 concurrent observations
+each, including budget saturation and oversized-message isolation. The
+repeatable Release experiment sampled three HTTP and three HTTPS runs; see the
+[architecture record](docs/architecture/server-foundation.md) for conditions
+and results.
 
 **Limited:** the sequential `serve_one` API remains thread-affine. Concurrent
 `serve` blocks its caller; `stop` can be called from another thread and may
@@ -32,7 +41,7 @@ occupies a bounded slot; excess connections wait in the configured OS listen
 backlog. No persistent sessions, streaming, routing or unbounded queue is
 exposed.
 
-**Planned:** further interoperability, resource and shutdown qualification and
+**Planned:** further interoperability and shutdown qualification and
 the additional web application facilities needed by the official Vix Registry. See
 [Server architecture](docs/architecture/server-foundation.md) for the current
 contracts and remaining requirements.
@@ -74,6 +83,8 @@ to exercise Vix's automatic development sanitizers. Both create temporary
 local certificates and write detailed observations. The HTTP library is
 exported as package target
 `http`; the HTTPS library is exported as `https` in `vix.package.toml`.
+`python3 tests/resource_experiment.py` records repeated Release resource and
+latency observations in `/tmp/rix-resource-observations.json`.
 
 ## Server API
 
@@ -88,7 +99,30 @@ invalid configuration, a closed server, an empty handler and cancellation.
 `HttpConcurrentServer` and `HttpsConcurrentServer` add `start`,
 `local_endpoint`, blocking `serve(Handler)`, `request_stop`, bounded-wait
 `stop(wait_ms)`, and `stats`. `ConcurrentServerConfig` sets active connections,
-fixed handler workers, pending handler slots and per-session deadlines.
+fixed handler workers, pending handler slots and per-session deadlines. It also
+accepts `max_reserved_message_bytes`. Each admitted slot reserves the sum of
+the Vix decoded-request and serialized-response ceilings. Zero derives the
+budget from `max_active_connections`; a smaller explicit budget reduces the
+number of slots admitted. For example:
+
+```cpp
+rix::ConcurrentServerConfig config;
+config.max_active_connections = 8;
+config.handler_workers = 2;
+config.pending_handlers = 2;
+config.max_reserved_message_bytes = 4 *
+    (config.limits.total_decoded_message_bytes +
+     config.limits.serialized_message_bytes); // Admit at most four sessions.
+```
+
+This is reserved logical capacity, not allocated memory or a process RSS
+limit. Vix HTTP validates configured message sizes and header counts; Rix
+rejects limits outside Vix's supported ceilings. `ServerStats` reports live
+connection, handshake and handler counts, current/peak reservations, resource
+rejections and deadline expirations. These are bounded summaries, not a
+per-client log. Application handler memory, TLS internals and kernel buffers
+remain outside Rix accounting.
+
 Accepted connections are capped; excess clients remain in the operating
 system's bounded listen backlog until capacity frees. A full handler resource
 closes the affected session and increments `handler_rejections`. Handlers may

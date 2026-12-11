@@ -5,10 +5,11 @@
 
 int main(int argc, char **argv)
 {
-  if (argc != 9)
+  if (argc != 9 && argc != 10)
   {
     std::cerr << "usage: https_multi_example <port> <max-active> <workers> "
-                 "<pending-handlers> <deadline-ms> <stop-wait-ms> <cert> <key>\n";
+                 "<pending-handlers> <deadline-ms> <stop-wait-ms> <cert> <key> "
+                 "[message-budget-bytes]\n";
     return 2;
   }
   std::uint32_t values[6]{};
@@ -21,6 +22,9 @@ int main(int argc, char **argv)
   config.handler_workers = values[2];
   config.pending_handlers = values[3];
   config.operation_timeout_ms = values[4];
+  std::uint32_t budget{};
+  if (argc == 10 && !rix::example::number(argv[9], budget)) return 2;
+  if (argc == 10) config.max_reserved_message_bytes = budget;
   vix::tls::TlsServerOptions tls;
   tls.certificate_chain_file = argv[7];
   tls.private_key_file = argv[8];

@@ -5,10 +5,10 @@
 
 int main(int argc, char **argv)
 {
-  if (argc != 7)
+  if (argc != 7 && argc != 8)
   {
     std::cerr << "usage: http_multi_example <port> <max-active> <workers> "
-                 "<pending-handlers> <deadline-ms> <stop-wait-ms>\n";
+                 "<pending-handlers> <deadline-ms> <stop-wait-ms> [message-budget-bytes]\n";
     return 2;
   }
   std::uint32_t values[6]{};
@@ -21,6 +21,9 @@ int main(int argc, char **argv)
   config.handler_workers = values[2];
   config.pending_handlers = values[3];
   config.operation_timeout_ms = values[4];
+  std::uint32_t budget{};
+  if (argc == 8 && !rix::example::number(argv[7], budget)) return 2;
+  if (argc == 8) config.max_reserved_message_bytes = budget;
   auto created = rix::HttpConcurrentServer::start(config);
   if (!created)
   {
