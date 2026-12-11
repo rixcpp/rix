@@ -540,3 +540,52 @@ the connection is retired on these requests. Malformed or ambiguous framing,
 an incomplete body and early TLS closure also retire the connection. This
 candidate does not produce a 4xx response before draining a rejected request
 body; it closes the connection because its framing cannot safely be reused.
+
+## Essential web layer (2026-12-11)
+
+`App` is a small HTTP application adapter over `HttpConcurrentServer`; it does
+not own a new listener, scheduler or HTTP parser. Routes are registered before
+`run`, then held immutable while Vix's bounded handler workers invoke them.
+`rix/rix.hpp` is the complete umbrella for every currently integrated Rix
+capability, including HTTPS and streaming. The specialized `Router.hpp`,
+`Request.hpp`, `Response.hpp` and `Json.hpp` headers are self-contained. The
+HTTP-only umbrella consumer retains no OpenSSL runtime dependency. This web
+adapter currently runs HTTP; applications can continue using the existing
+`HttpsConcurrentServer` directly while an HTTPS App entry point remains
+deferred. This separation preserves HTTP-only linkage.
+The one adapter accepts `()`, `(const Request&)` and `(const Request&,
+Response&)`, with `void`, text, `Json`, `Response` and Vix HTTP response
+values. Exceptions become a 500 response without stopping other connections.
+Path parameters capture one nonempty raw segment. A static route takes
+precedence over a matching parameter route; duplicate structural patterns
+for the same method are rejected at registration. An unmatched path produces
+404; a path with only another method produces 405. The application owns its
+routes until `run` returns; `stop` may be called from another thread.
+
+`Request` borrows the Vix-owned request for one handler invocation. Its path,
+parameter, query and header views must not escape that invocation. Query and
+path parameter values are raw encoded text, with no percent-decoding or path
+normalization. `json_body()` parses the bounded buffered body into an owned
+`Json` and returns an empty optional on malformed JSON. `Response` owns its
+status, headers and buffered body; Vix validates and frames the final message.
+JSON uses the installed Vix JSON header and its nlohmann dependency. Ordinary
+buffered message limits and connection capacity remain those of Server Core;
+streaming handlers remain a separate explicit API for large bodies.
+
+The installed Vix `3.0.0-dev.8a39632` buffered serializer rejects an empty
+no-header 204 response as `response headers exceed configured limits`: its
+header-size check assumes at least one header field. The Rix builder rejects
+204 and 304 explicitly for this fixed-SDK milestone, rather than closing the
+client without a response. This is a precise lower-layer limitation for a
+later Vix correction, not a reason to add a second serializer in Rix.
+
+`tests/web_integration.py` exercises the public example signatures through an
+external HTTP client, including a reused socket, route priority, parameters,
+JSON input/output, 201, 400, 404, 405, 500 and recovery after a handler
+exception. It passed 12 exchanges in Release and 12 with development
+ASan/UBSan. The native `vix test` contract passed; the prior HTTP/HTTPS and
+concurrent workflows passed 24 and 61 observations. Each specialized header
+compiled alone, and the HTTP-only umbrella executable had no OpenSSL
+`DT_NEEDED`. The native package export remains `http`; existing HTTPS Server
+Core and HTTP-only OpenSSL isolation are unaffected. Middleware, validation,
+file transfer and Registry features remain deferred.

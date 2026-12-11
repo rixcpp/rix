@@ -7,7 +7,7 @@ cxx-standard = "c++20"
 [[targets]]
 name = "rix"
 kind = "static"
-sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp", "src/ConcurrentHttpServer.cpp", "src/StreamExchange.cpp"]
+sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp", "src/ConcurrentHttpServer.cpp", "src/StreamExchange.cpp", "src/App.cpp"]
 [targets.includes]
 public = ["include"]
 [targets.sdk]
@@ -60,6 +60,20 @@ kind = "executable"
 sources = ["tests/server_contract.cpp"]
 [targets.uses]
 private = ["rix", "rix_https"]
+
+[[targets]]
+name = "web_example"
+kind = "executable"
+sources = ["examples/web_app.cpp"]
+[targets.uses]
+private = ["rix"]
+
+[[targets]]
+name = "web_contract"
+kind = "executable"
+sources = ["tests/web_contract.cpp"]
+[targets.uses]
+private = ["rix"]
 
 [[tests]]
 name = "server_contract"

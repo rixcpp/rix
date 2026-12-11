@@ -8,6 +8,42 @@ concurrency mechanisms.
 
 ## Current maturity
 
+**Essential web layer:** `#include <rix/rix.hpp>` is the complete public
+umbrella: it exposes the existing HTTP/HTTPS Server Core, streaming and the
+new `App`, request view, response builder and JSON values. Self-contained
+`Router.hpp`, `Request.hpp`, `Response.hpp` and `Json.hpp` support narrower
+includes. Routes run on the bounded concurrent
+HTTP Server Core. The following is a complete minimal application:
+
+```cpp
+int main()
+{
+    rix::App app;
+    app.get("/", [] { return "Hello from Rix!"; });
+    app.get("/health", [] { return rix::json("status", "ok"); });
+    app.get("/packages/{name}", [](const auto& req) {
+        return rix::json("name", req.param("name"));
+    });
+    app.post("/packages", [](const auto&, auto& res) {
+        res.created().json("message", "Package published");
+    });
+    return app.run(8080) ? 0 : 1;
+}
+```
+
+`rix::json("name", "example", "available", true)` creates a JSON object;
+`rix::Json::array(...)` and nested `rix::json(...)` values provide structured
+data. A handler may take no arguments, a `const Request&`, or a request and
+`Response&`; it may return text, JSON, a response, or `void` when using the
+response builder. `Request` exposes `path`, `param`, `query`, `header`, `body`
+and `json_body`. Route parameters and query values are currently raw encoded
+text. `Response` supports status, headers, text and JSON; `created()` sets 201.
+The installed Vix buffered response currently rejects empty 204/304 responses;
+Rix rejects those status codes explicitly until that Vix limitation is fixed.
+The JSON header uses Vix's JSON module and requires its `nlohmann/json.hpp`
+header dependency in the consuming C++ environment.
+See [the working example](examples/web_app.cpp) and the architecture record.
+
 **Implemented:** a C++20 native Vix library with both the original sequential
 `HttpServer`/`HttpsServer` and bounded multi-connection
 `HttpConcurrentServer`/`HttpsConcurrentServer`. By default each connection
