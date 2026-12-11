@@ -95,9 +95,13 @@ namespace rix::example
                 << " resource_rejections=" << stats.resource_limit_rejections
                 << " deadlines=" << stats.deadline_expirations << std::endl;
     }
+    std::uint32_t grace_ms{};
+    const bool graceful = line.starts_with("grace ") &&
+        number(std::string_view{line}.substr(6), grace_ms);
     auto stopped = [&]() -> vix::Result<void>
     {
-      auto first = server.stop(stop_wait_ms);
+      auto first = graceful ? server.stop_gracefully(grace_ms, stop_wait_ms)
+                            : server.stop(stop_wait_ms);
       if (!first && first.error().identity() == shutdown_incomplete)
       {
         std::cerr << "FIRST_STOP_INCOMPLETE\n";

@@ -70,8 +70,21 @@ namespace rix
     std::size_t max_reserved_message_bytes{0};
   };
 
+  enum class ServerLifecycle
+  {
+    Ready,
+    Running,
+    AdmissionClosed,
+    Draining,
+    CancellationRequested,
+    Retiring,
+    Stopped,
+    IncompleteShutdown
+  };
+
   struct ServerStats
   {
+    ServerLifecycle lifecycle{ServerLifecycle::Ready};
     std::uint64_t accepted{};
     std::uint64_t completed{};
     std::uint64_t failed{};
@@ -111,6 +124,10 @@ namespace rix
     [[nodiscard]] vix::Result<ServerStats> serve(ConcurrentHandler);
     void request_stop() noexcept;
     [[nodiscard]] vix::Result<void> stop(std::uint32_t wait_ms = 5000);
+    // Stop admission, allow admitted exchanges to finish for grace_ms, then
+    // request cooperative cancellation. A timeout keeps ownership for retry.
+    [[nodiscard]] vix::Result<void> stop_gracefully(
+        std::uint32_t grace_ms, std::uint32_t wait_ms = 5000);
     [[nodiscard]] ServerStats stats() const;
 
   private:

@@ -161,8 +161,14 @@ namespace rix::detail
 
     void request_stop() noexcept
     {
-      stopping_.store(true, std::memory_order_release);
-      (void)stop_source_.request_cancel();
+      close_admission();
+      cancellation_requested_.store(true, std::memory_order_release);
+      {
+        std::lock_guard lock(mutex_);
+        if (!cleanup_started_ && !finished_)
+          stats_.lifecycle = ServerLifecycle::CancellationRequested;
+      }
+      (void)session_stop_source_.request_cancel();
       // WorkHandle cancellation is cooperative. Copy bounded slot ownership
       // outside the core lock: callbacks may retire slots synchronously.
       try
@@ -194,6 +200,60 @@ namespace rix::detail
     vix::Result<void> stop(std::uint32_t wait_ms)
     {
       request_stop();
+      finish_before_serve();
+      return wait_finished(wait_ms);
+    }
+
+    vix::Result<void> stop_gracefully(std::uint32_t grace_ms,
+                                     std::uint32_t wait_ms)
+    {
+      if (grace_ms > 30000)
+        return vix::Error{invalid_configuration,
+                          "grace period must be at most 30000 ms"};
+      close_admission();
+      finish_before_serve();
+      if (grace_ms != 0)
+      {
+        std::unique_lock lock(mutex_);
+        if (!cleanup_started_ && !finished_ &&
+            !cancellation_requested_.load(std::memory_order_acquire))
+        {
+          stats_.lifecycle = ServerLifecycle::Draining;
+          changed_.wait_for(lock, std::chrono::milliseconds(grace_ms), [this]
+          {
+            return finished_ || slots_.empty() ||
+                   cancellation_requested_.load(std::memory_order_acquire);
+          });
+        }
+      }
+      // Accepted work that did not drain in the grace period receives the
+      // same cooperative cancellation policy as an immediate stop.
+      bool drained;
+      {
+        std::lock_guard lock(mutex_);
+        drained = slots_.empty() || finished_;
+      }
+      if (!drained) request_stop();
+      return wait_finished(wait_ms);
+    }
+
+  private:
+    void close_admission() noexcept
+    {
+      stopping_.store(true, std::memory_order_release);
+      {
+        std::lock_guard lock(mutex_);
+        if (!cleanup_started_ && !finished_ &&
+            !cancellation_requested_.load(std::memory_order_acquire) &&
+            stats_.lifecycle != ServerLifecycle::Draining)
+          stats_.lifecycle = ServerLifecycle::AdmissionClosed;
+      }
+      (void)accept_stop_source_.request_cancel();
+      changed_.notify_all();
+    }
+
+    void finish_before_serve()
+    {
       bool cleanup_idle = false;
       {
         std::lock_guard lock(mutex_);
@@ -210,17 +270,27 @@ namespace rix::detail
           std::lock_guard lock(mutex_);
           terminal_error_ = std::move(error);
           finished_ = true;
+          stats_.lifecycle = ServerLifecycle::Stopped;
         }
         changed_.notify_all();
       }
+    }
+
+    vix::Result<void> wait_finished(std::uint32_t wait_ms)
+    {
       std::unique_lock lock(mutex_);
       if (!changed_.wait_for(lock, std::chrono::milliseconds(wait_ms),
                              [this] { return finished_; }))
+      {
+        stats_.lifecycle = ServerLifecycle::IncompleteShutdown;
         return vix::Error{shutdown_incomplete,
                           "server shutdown is still waiting for accepted handlers"};
+      }
       if (terminal_error_) return *terminal_error_;
       return vix::Result<void>::success();
     }
+
+  public:
 
     vix::Result<ServerStats> serve(ConcurrentHandler handler)
     {
@@ -236,6 +306,7 @@ namespace rix::detail
           return vix::Error{server_stopped, "server is stopping"};
         started_ = true;
         handler_ = std::move(owned);
+        stats_.lifecycle = ServerLifecycle::Running;
       }
 
       std::optional<vix::Error> fatal;
@@ -251,7 +322,7 @@ namespace rix::detail
           if (stopping_.load(std::memory_order_acquire)) break;
         }
         AcceptorOptions options;
-        options.operation.cancellation = stop_source_.token();
+        options.operation.cancellation = accept_stop_source_.token();
         options.limits = config_.limits;
         auto prepared = acceptor_(provider_, listener_, std::move(options));
         if (!prepared)
@@ -353,17 +424,19 @@ namespace rix::detail
         }
       }
 
-      request_stop();
+      if (fatal) request_stop();
       {
         std::unique_lock lock(mutex_);
         changed_.wait(lock, [this] { return slots_.empty(); });
         cleanup_started_ = true;
+        stats_.lifecycle = ServerLifecycle::Retiring;
       }
       auto cleanup_error = close_resources();
       {
         std::lock_guard lock(mutex_);
         terminal_error_ = fatal ? std::move(fatal) : std::move(cleanup_error);
         finished_ = true;
+        stats_.lifecycle = ServerLifecycle::Stopped;
       }
       changed_.notify_all();
       if (terminal_error_) return *terminal_error_;
@@ -433,7 +506,7 @@ namespace rix::detail
       {
         slot->enter(Slot::Phase::Handshaking);
         AcceptorOptions options;
-        options.operation = {owner->stop_source_.token(), slot->deadline};
+        options.operation = {owner->session_stop_source_.token(), slot->deadline};
         options.limits = owner->config_.limits;
         auto prepared = owner->negotiator_(owner->provider_, std::move(connection),
                                             std::move(options));
@@ -451,7 +524,7 @@ namespace rix::detail
               : negotiated.error());
           co_return;
         }
-        if (owner->stopping_.load(std::memory_order_acquire))
+        if (owner->cancellation_requested_.load(std::memory_order_acquire))
         {
           auto session = negotiated.take();
           session.close();
@@ -480,7 +553,8 @@ namespace rix::detail
     {
       try
       {
-        vix::network::OperationOptions options{owner->stop_source_.token(), slot->deadline};
+        vix::network::OperationOptions options{
+            owner->session_stop_source_.token(), slot->deadline};
         slot->enter(Slot::Phase::Receiving);
         auto prepared = session.receive_request(options);
         if (!prepared)
@@ -499,7 +573,7 @@ namespace rix::detail
           co_return;
         }
         auto request = received.take();
-        if (owner->stopping_.load(std::memory_order_acquire))
+        if (owner->cancellation_requested_.load(std::memory_order_acquire))
         {
           session.close();
           owner->retire(slot, vix::Error{operation_cancelled,
@@ -535,7 +609,7 @@ namespace rix::detail
           std::lock_guard lock(slot->mutex);
           slot->work = work;
         }
-        if (owner->stopping_.load(std::memory_order_acquire))
+        if (owner->cancellation_requested_.load(std::memory_order_acquire))
           (void)work.request_cancel();
         auto handled = co_await HandlerAwaiter{std::move(work)};
         if (!handled)
@@ -649,7 +723,8 @@ namespace rix::detail
     Negotiator negotiator_;
     std::size_t message_reservation_{};
     std::size_t admission_capacity_{};
-    vix::CancellationSource stop_source_;
+    vix::CancellationSource accept_stop_source_;
+    vix::CancellationSource session_stop_source_;
     std::shared_ptr<const ConcurrentHandler> handler_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
@@ -657,6 +732,7 @@ namespace rix::detail
     ServerStats stats_;
     std::optional<vix::Error> terminal_error_;
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> cancellation_requested_{false};
     std::uint64_t next_id_{1};
     bool started_{};
     bool cleanup_started_{};

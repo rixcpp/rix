@@ -49,6 +49,8 @@ namespace rix
     [[nodiscard]] vix::Result<ServerStats> serve(ConcurrentHandler);
     void request_stop() noexcept;
     [[nodiscard]] vix::Result<void> stop(std::uint32_t wait_ms = 5000);
+    [[nodiscard]] vix::Result<void> stop_gracefully(
+        std::uint32_t grace_ms, std::uint32_t wait_ms = 5000);
     [[nodiscard]] ServerStats stats() const;
 
   private:

@@ -18,6 +18,11 @@ HTTPS accepts TCP first and uses Vix's independent authenticated handshake
 operation. Pending handshakes consume connection capacity.
 Phase 3 adds a logical message reservation budget and live resource counters.
 The budget limits accepted sessions; it is distinct from actual RSS.
+Concurrent servers also offer `stop_gracefully(grace_ms, wait_ms)`: admission
+closes immediately, admitted exchanges may finish during the grace period,
+and remaining work receives cooperative cancellation afterward. An incomplete
+stop retains server ownership so it can be retried. `stop()` keeps its
+immediate-cancellation behavior.
 
 **Validated:** Linux x86-64 with Vix `3.0.0-dev.010e267d`, GCC
 13.3 and external HTTP/TLS clients. Integration checks cover overlapping HTTP

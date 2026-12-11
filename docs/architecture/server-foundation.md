@@ -351,3 +351,60 @@ metadata. Those classifications were corrected in a separate Vix commit;
 the historical CMake identifiers are retained. Historical engineering
 reports remain unchanged. The current SDK metadata identifies HTTP, TLS and
 HTTPS as integrated Domains.
+
+## Graceful shutdown of buffered sessions
+
+`HttpConcurrentServer` and `HttpsConcurrentServer` share the same shutdown
+implementation. `stop_gracefully(grace_ms, wait_ms)` accepts a grace period
+from 0 through 30,000 ms. It closes admission and cancels the one pending
+accept without cancelling accepted slots. Those slots retain their original
+finite total-exchange deadline; pending TLS handshakes, receivers, queued
+handlers, running handlers and senders may finish within the grace period.
+When the period expires, the server cancels active Network operations and
+requests cancellation of Vix handler work. A running C++ handler must
+cooperate or return normally. `wait_ms` bounds the subsequent wait for full
+retirement. An incomplete result retains the server and all resources for a
+later `stop()` or `stop_gracefully()` call. Zero grace is equivalent to
+immediate cancellation. `request_stop()` and `stop()` retain the immediate
+policy, and an immediate stop supersedes concurrent graceful draining.
+
+`ServerStats::lifecycle` distinguishes ready, running, admission closed,
+draining, cancellation requested, resource retirement, stopped and incomplete
+shutdown. The accept operation retires before the listener is closed;
+accepted sessions retire before the handler resource, listener and Network
+provider are shut down, in that order. No handler is detached or forcibly
+terminated. A response counts as complete only after Vix `send_response`
+reports success. The existing Vix one-exchange response and TLS completion
+semantics remain the lower-level boundary. Persistent sessions and streams
+will need their own drain and partial-transmission regressions.
+
+The installed Release and development ASan+UBSan concurrent workflows each
+passed 39 observations with CMake and Ninja blocked. Cases include HTTP and
+HTTPS idle graceful stop, a slow handler completing during grace, a
+noncooperative handler remaining after grace and causing a retryable
+incomplete stop, and a pending TLS handshake cancelled after grace. The
+directly linked full-TSan workflow passed 37 runtime observations, and the
+contract test passed under installed Vix and full TSan, including stop before
+serve and concurrent immediate/graceful stop requests. These bounded tests
+do not establish universal lifetime or shutdown correctness.
+
+## Server Core work queue
+
+This section tracks the remaining Server Core campaign in dependency order.
+It is the internal work queue; the preceding sections retain their Phase 1–3
+engineering evidence. Statuses refer to validated behavior, not just code.
+
+| Task | Status | Dependency and completion evidence |
+| --- | --- | --- |
+| S1 Graceful shutdown | Validated for one-exchange sessions | HTTP/HTTPS Release and ASan+UBSan workflows: 39 observations each; full TSan: 37 runtime observations; contract tests pass. Persistent and streaming shutdown cases remain dependent on S2–S3. |
+| S2 Persistent sessions | Pending | S1; Vix public HTTP/HTTPS sessions currently permit one exchange. Reuse the production parser and transport ownership; validate actual connection reuse. |
+| S3 Streaming | Pending | S2; private Vix parser supports bounded incremental bodies, but public protocol session operations remain buffered. |
+| S4 Backpressure and budgets | Pending | S3; verify producer suspension and aggregate owned-buffer limits. |
+| S5 Protocol and lifecycle security | Pending | S2–S4; malformed framing, TLS retirement, cancellation and fully instrumented sanitizer regressions. |
+| S6 Production qualification | Pending | S1–S5; representative Release workloads and independent deployment. |
+| S7 Server Core completion | Pending | S1–S6; consolidate public contracts, examples, package exports and remaining limits. |
+
+The accepted Vix-only retirement TSan qualification above remains the baseline.
+The private Vix HTTP session and streaming research record contains useful
+parser and transport evidence, but it is not a public persistent-session or
+streaming implementation.

@@ -2,7 +2,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
 #include <limits>
+#include <thread>
 
 #define CHECK(test) do { if (!(test)) { std::fprintf(stderr, "failed: %s:%d: %s\n", __FILE__, __LINE__, #test); std::abort(); } } while (false)
 
@@ -96,5 +99,50 @@ int main()
   CHECK(!concurrent_server.serve([](const auto &) -> vix::Result<vix::http::Response>
     { return vix::http::Response{}; }));
   CHECK(!concurrent_server.local_endpoint());
+  auto graceful_started = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(graceful_started);
+  auto graceful_server = graceful_started.take();
+  CHECK(graceful_server.stats().lifecycle == rix::ServerLifecycle::Ready);
+  auto invalid_grace = graceful_server.stop_gracefully(30001);
+  CHECK(!invalid_grace && invalid_grace.error().identity() == rix::invalid_configuration);
+  CHECK(graceful_server.stats().lifecycle == rix::ServerLifecycle::Ready);
+  CHECK(graceful_server.stop_gracefully(100));
+  CHECK(graceful_server.stats().lifecycle == rix::ServerLifecycle::Stopped);
+  CHECK(graceful_server.stop_gracefully(100));
+  CHECK(graceful_server.stop());
+
+  auto concurrent_stop_started = rix::HttpConcurrentServer::start(concurrent);
+  CHECK(concurrent_stop_started);
+  auto concurrent_stop_server = concurrent_stop_started.take();
+  std::atomic<bool> serve_ok{false};
+  std::thread serving([&]
+  {
+    auto result = concurrent_stop_server.serve(
+        [](const auto &) -> vix::Result<vix::http::Response>
+        { return vix::http::Response{}; });
+    serve_ok.store(static_cast<bool>(result), std::memory_order_release);
+  });
+  const auto ready_by = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (concurrent_stop_server.stats().lifecycle != rix::ServerLifecycle::Running &&
+         std::chrono::steady_clock::now() < ready_by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(concurrent_stop_server.stats().lifecycle == rix::ServerLifecycle::Running);
+  std::atomic<bool> first_ok{false};
+  std::atomic<bool> second_ok{false};
+  std::thread first([&]
+  {
+    first_ok.store(static_cast<bool>(concurrent_stop_server.stop_gracefully(100, 5000)),
+                   std::memory_order_release);
+  });
+  std::thread second_stop([&]
+  {
+    second_ok.store(static_cast<bool>(concurrent_stop_server.stop(5000)),
+                    std::memory_order_release);
+  });
+  first.join();
+  second_stop.join();
+  serving.join();
+  CHECK(first_ok && second_ok && serve_ok);
+  CHECK(concurrent_stop_server.stats().lifecycle == rix::ServerLifecycle::Stopped);
   return 0;
 }

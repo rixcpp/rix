@@ -65,5 +65,11 @@ namespace rix
     return core_->stop(wait_ms);
   }
 
+  vix::Result<void> HttpsConcurrentServer::stop_gracefully(
+      std::uint32_t grace_ms, std::uint32_t wait_ms)
+  {
+    return core_->stop_gracefully(grace_ms, wait_ms);
+  }
+
   ServerStats HttpsConcurrentServer::stats() const { return core_->stats(); }
 }

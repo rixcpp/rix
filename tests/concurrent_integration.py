@@ -74,8 +74,8 @@ def main():
         assert match, (target, line, proc.poll())
         return proc, int(match.group(1))
 
-    def finish(name, proc, expect_incomplete=False):
-        proc.stdin.write("stop\n")
+    def finish(name, proc, expect_incomplete=False, grace_ms=None):
+        proc.stdin.write(f"grace {grace_ms}\n" if grace_ms is not None else "stop\n")
         proc.stdin.flush()
         try:
             status = proc.wait(timeout=9)
@@ -481,6 +481,46 @@ def main():
                          "RIX_MULTI_SECURE_OK" if secure else "RIX_MULTI_OK")
                 time.sleep(0.1)
                 finish(f"{name}-{index}", proc)
+
+        # Admission closes at the beginning of graceful stop, while work
+        # already in a handler may complete before the grace period expires.
+        for name, secure in (("http", False), ("https", True)):
+            proc, port = spawn(https=secure)
+            finish(f"{name}-graceful-idle", proc, grace_ms=200)
+
+            proc, port = spawn(https=secure, stop_wait=20)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                response = pool.submit(curl, port, "/slow", secure)
+                deadline = time.monotonic() + 2
+                while current(proc)["running_handlers"] == 0:
+                    assert time.monotonic() < deadline, "slow handler did not start"
+                    time.sleep(0.01)
+                stats = finish(f"{name}-graceful-drain", proc, grace_ms=1000)
+                check_ok(response.result(timeout=4),
+                         "RIX_MULTI_SECURE_OK" if secure else "RIX_MULTI_OK")
+                assert stats["completed"] == 1 and stats["cancelled"] == 0, stats
+
+            proc, port = spawn(https=secure, stop_wait=20)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                response = pool.submit(curl, port, "/hold", secure)
+                deadline = time.monotonic() + 2
+                while current(proc)["running_handlers"] == 0:
+                    assert time.monotonic() < deadline, "held handler did not start"
+                    time.sleep(0.01)
+                stats = finish(f"{name}-grace-expired", proc,
+                               expect_incomplete=True, grace_ms=50)
+                assert response.result(timeout=4)["status"] != 0
+                assert stats["cancelled"] >= 1, stats
+
+        proc, port = spawn(https=True)
+        stalled_handshake = socket.create_connection(("127.0.0.1", port), timeout=2)
+        deadline = time.monotonic() + 2
+        while current(proc)["handshakes"] == 0:
+            assert time.monotonic() < deadline, "handshake did not start"
+            time.sleep(0.01)
+        stats = finish("https-grace-expired-handshake", proc, grace_ms=50)
+        stalled_handshake.close()
+        assert stats["cancelled"] >= 1, stats
     finally:
         for proc in live:
             if proc.poll() is None:
