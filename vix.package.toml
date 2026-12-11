@@ -8,9 +8,13 @@ type = "native-vix"
 include-roots = ["include"]
 
 [[exports]]
+name = "rix"
+project-target = "rix"
+
+[[exports]]
 name = "http"
 project-target = "rix"
 
 [[exports]]
 name = "https"
-project-target = "rix_https"
+project-target = "rix"

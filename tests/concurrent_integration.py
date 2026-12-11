@@ -31,7 +31,7 @@ def main():
     exports = re.findall(r'\[\[exports\]\]\s+name = "([^"]+)"\s+'
                          r'project-target = "([^"]+)"',
                          (root / "vix.package.toml").read_text())
-    assert exports == [("http", "rix"), ("https", "rix_https")], exports
+    assert exports == [("rix", "rix"), ("http", "rix"), ("https", "rix")], exports
     records = []
     live = []
 

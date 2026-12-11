@@ -8,7 +8,7 @@ concurrency mechanisms.
 
 ## Current maturity
 
-**Essential web layer:** `#include <rix/rix.hpp>` is the complete public
+**Application infrastructure:** `#include <rix/rix.hpp>` is the complete public
 umbrella: it exposes the existing HTTP/HTTPS Server Core, streaming and the
 new `App`, request view, response builder and JSON values. Self-contained
 `Router.hpp`, `Request.hpp`, `Response.hpp` and `Json.hpp` support narrower
@@ -16,6 +16,8 @@ includes. Routes run on the bounded concurrent
 HTTP Server Core. The following is a complete minimal application:
 
 ```cpp
+#include <rix/rix.hpp>
+
 int main()
 {
     rix::App app;
@@ -38,11 +40,37 @@ data. A handler may take no arguments, a `const Request&`, or a request and
 response builder. `Request` exposes `path`, `param`, `query`, `header`, `body`
 and `json_body`. Route parameters and query values are currently raw encoded
 text. `Response` supports status, headers, text and JSON; `created()` sets 201.
-The installed Vix buffered response currently rejects empty 204/304 responses;
-Rix rejects those status codes explicitly until that Vix limitation is fixed.
-The JSON header uses Vix's JSON module and requires its `nlohmann/json.hpp`
-header dependency in the consuming C++ environment.
+Vix `3.0.0-dev.75ce7571` correctly sends empty 204/304 responses. Rix includes
+its JSON header dependency in the framework package; no separate JSON header
+installation is needed.
 See [the working example](examples/web_app.cpp) and the architecture record.
+
+## Application infrastructure
+
+Rix has one native framework target, `rix`, and one primary package export,
+`rix`. The older `http` and `https` export names remain aliases to the same
+target. A single App route table serves HTTP through `run(port)` or HTTPS
+through `run_https(port, tls_options)`; the latter requires Vix TLS certificate
+options. The HTTP-only executable retains no OpenSSL runtime dependency.
+
+Application middleware runs in registration order before the handler and
+unwinds afterward. Pass route-specific middleware after a route handler.
+`Next` is a one-shot, non-copyable continuation; a middleware can return a
+response without calling it. `Request::set` and `context` hold request-scoped
+JSON values. Handlers and middleware must be safe for concurrent calls.
+
+`Validation` checks JSON objects, required fields, strings, integers,
+booleans, and token-shaped route or query values. Its `error()` returns a
+structured 400 JSON response. A malformed JSON body never passes validation.
+
+For binary transfers, `stream_post` provides bounded request chunks through
+`Request::read_body` or `save_to(new_path)`. `save_to` uses Vix Files and removes
+an incomplete newly created file. `Response::file(path)` sends a file in bounded
+chunks with `application/octet-stream` by default. The existing
+`max_stream_request_bytes`, `max_stream_response_bytes`, chunk size and
+operation deadlines apply. The [application infrastructure example](examples/app_infrastructure.cpp)
+shows these APIs. Uploads and downloads are single HTTP exchanges; Rix does
+not implement multipart or a storage service.
 
 **Implemented:** a C++20 native Vix library with both the original sequential
 `HttpServer`/`HttpsServer` and bounded multi-connection
@@ -131,9 +159,9 @@ are for interoperability testing and are not persistent services.
 Run the bounded integration workflows with `python3 tests/integration.py` and
 `python3 tests/concurrent_integration.py`. The latter accepts `--development`
 to exercise Vix's automatic development sanitizers. Both create temporary
-local certificates and write detailed observations. The HTTP library is
-exported as package target
-`http`; the HTTPS library is exported as `https` in `vix.package.toml`.
+local certificates and write detailed observations. The complete framework is
+exported as package target `rix`; `http` and `https` remain compatibility
+aliases for that same target in `vix.package.toml`.
 `python3 tests/resource_experiment.py` records repeated Release resource and
 latency observations in `/tmp/rix-resource-observations.json`.
 

@@ -54,7 +54,9 @@ namespace rix
       return vix::Error{operation_cancelled, "request stream was cancelled"};
     if (terminal.status() == vix::CompletionStatus::Failure)
       return terminal.error();
-    return terminal.take();
+    auto chunk = terminal.take();
+    if (chunk.end) request_complete_ = true;
+    return chunk;
   }
 
   vix::Result<void> StreamExchange::begin_response(

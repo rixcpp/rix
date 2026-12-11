@@ -7,24 +7,12 @@ cxx-standard = "c++20"
 [[targets]]
 name = "rix"
 kind = "static"
-sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp", "src/ConcurrentHttpServer.cpp", "src/StreamExchange.cpp", "src/App.cpp"]
+sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp", "src/ConcurrentHttpServer.cpp", "src/StreamExchange.cpp", "src/App.cpp", "src/AppHttps.cpp", "src/AppTransfer.cpp", "src/HttpsServer.cpp", "src/ConcurrentHttpsServer.cpp"]
 [targets.includes]
 public = ["include"]
 [targets.sdk]
-public = ["HTTP"]
-private = ["Concurrency"]
-
-[[targets]]
-name = "rix_https"
-kind = "static"
-sources = ["src/HttpsServer.cpp", "src/ConcurrentHttpsServer.cpp"]
-[targets.includes]
-public = ["include"]
-[targets.uses]
-private = ["rix"]
-[targets.sdk]
-public = ["HTTPS"]
-private = ["Concurrency"]
+public = ["HTTP", "HTTPS"]
+private = ["Concurrency", "Files"]
 
 [[targets]]
 name = "http_example"
@@ -38,7 +26,7 @@ name = "https_example"
 kind = "executable"
 sources = ["examples/https_server.cpp"]
 [targets.uses]
-private = ["rix_https"]
+private = ["rix"]
 
 [[targets]]
 name = "http_multi_example"
@@ -52,14 +40,14 @@ name = "https_multi_example"
 kind = "executable"
 sources = ["examples/https_multi_server.cpp"]
 [targets.uses]
-private = ["rix_https"]
+private = ["rix"]
 
 [[targets]]
 name = "server_contract"
 kind = "executable"
 sources = ["tests/server_contract.cpp"]
 [targets.uses]
-private = ["rix", "rix_https"]
+private = ["rix"]
 
 [[targets]]
 name = "web_example"
@@ -72,6 +60,13 @@ private = ["rix"]
 name = "web_contract"
 kind = "executable"
 sources = ["tests/web_contract.cpp"]
+[targets.uses]
+private = ["rix"]
+
+[[targets]]
+name = "app_infrastructure_example"
+kind = "executable"
+sources = ["examples/app_infrastructure.cpp"]
 [targets.uses]
 private = ["rix"]
 

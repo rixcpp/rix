@@ -2,12 +2,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
-int main()
+int main(int argc, char **argv)
 {
   auto nested = rix::json("name", "example", "version", "1.0.0",
                           "available", true, "meta", rix::json("count", 2));
@@ -15,6 +16,20 @@ int main()
   rix::ConcurrentServerConfig config;
   config.keep_alive = true;
   rix::App app{config};
+  app.use([](rix::Request &req, rix::Next &next)
+  {
+    req.set("trace", "outer");
+    auto response = next();
+    response.header("X-Outer", "done");
+    return response;
+  });
+  app.use([](rix::Request &req, rix::Next &next)
+  {
+    req.set("trace", "inner");
+    auto response = next();
+    response.header("X-Inner", "done");
+    return response;
+  });
   app.get("/", [] { return "Hello from Rix!"; });
   app.get("/health", [] { return rix::json("status", "ok"); });
   app.get("/packages/{name}", [](const auto &req)
@@ -30,16 +45,92 @@ int main()
   });
   app.get("/search", [](const auto &req)
   { return rix::json("q", req.query("q"), "header", req.header("X-Test")); });
+  app.get("/empty", [](const auto &, auto &res) { res.no_content(); });
+  app.get("/unchanged", [](const auto &, auto &res) { res.not_modified(); });
+  app.get("/discard", [](const auto &, auto &res)
+  { res.file("/unused/rix-file").no_content(); });
   app.get("/fail", []() -> std::string { throw std::runtime_error("handler failure"); });
+  app.get("/protected", [](const rix::Request &req)
+  { return rix::json("trace", *req.context("trace")); },
+  [](rix::Request &req, rix::Next &next)
+  {
+    if (req.header("Authorization") != "Bearer test")
+    { rix::Response denied; denied.status(401).json("error", "unauthorized"); return denied; }
+    auto response = next();
+    response.header("X-Authorized", "yes");
+    return response;
+  });
+  std::atomic<int> calls{0};
+  app.get("/once", [&calls] { return std::to_string(++calls); },
+  [](rix::Request &, rix::Next &next)
+  {
+    auto response = next();
+    try { (void)next(); rix::Response error; error.status(500); return error; }
+    catch (const std::logic_error &) { return response; }
+  });
+  app.post("/validate", [](const rix::Request &req) -> rix::Response
+  {
+    rix::Validation valid{req};
+    valid.string("name", 1, 32).integer("count", 0, 100).boolean("available");
+    if (auto error = valid.error()) return *error;
+    rix::Response response;
+    response.json("name", valid.value().at("name"));
+    return response;
+  });
+  app.get("/validate/{name}", [](const rix::Request &req) -> rix::Response
+  {
+    rix::Validation valid{req};
+    valid.param("name", 1, 32).query("tag", 1, 16);
+    if (auto error = valid.error()) return *error;
+    rix::Response response;
+    response.json("name", req.param("name"), "tag", req.query("tag"));
+    return response;
+  });
+  if (const char *artifact = std::getenv("RIX_TEST_ARTIFACT"))
+  {
+    const std::string path = artifact;
+    app.stream_post("/artifact", [path](rix::Request &req) -> rix::Response
+    {
+      rix::Response response;
+      auto stored = req.save_to(path);
+      if (!stored) return response.status(500).json("error", "upload_failed");
+      return response.created().json("bytes", stored.take());
+    }, [](rix::Request &req, rix::Next &next)
+    {
+      if (req.header("Authorization") != "Bearer test")
+      { rix::Response denied; denied.status(401).json("error", "unauthorized"); return denied; }
+      return next();
+    });
+    app.get("/artifact", [path]() -> rix::Response
+    { rix::Response response; return response.file(path); });
+    app.get("/artifact-missing", [path]() -> rix::Response
+    { rix::Response response; return response.file(path + ".missing"); });
+  }
+  if (const char *partial = std::getenv("RIX_TEST_PARTIAL"))
+  {
+    const std::string path = partial;
+    app.stream_post("/partial", [path](rix::Request &req) -> rix::Response
+    {
+      rix::Response response;
+      auto stored = req.save_to(path);
+      if (!stored) return response.status(500).json("error", "upload_failed");
+      return response.created().json("bytes", stored.take());
+    });
+  }
   try { app.get("/packages/{other}", [] { return "duplicate"; }); return 3; }
-  catch (const std::invalid_argument &) {}
-  try { rix::Response{}.status(204); return 6; }
   catch (const std::invalid_argument &) {}
 
   std::atomic<int> run_status{0};
   std::thread serving([&]
   {
-    auto result = app.run(0);
+    vix::Result<rix::ServerStats> result = [&]
+    {
+      if (argc != 3) return app.run(0);
+      vix::tls::TlsServerOptions tls;
+      tls.certificate_chain_file = argv[1];
+      tls.private_key_file = argv[2];
+      return app.run_https(0, std::move(tls));
+    }();
     if (result && result.value().last_error)
       std::cerr << "LAST_ERROR " << result.value().last_error->message() << '\n';
     if (!result) std::cerr << "RUN_ERROR " << result.error().message() << '\n';

@@ -1,12 +1,16 @@
 #pragma once
 
 #include <rix/Json.hpp>
+#include <rix/Stream.hpp>
 #include <vix/http/Http.hpp>
 #include <optional>
+#include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <unordered_map>
 
 namespace rix
 {
@@ -14,8 +18,9 @@ namespace rix
   {
   public:
     Request(const vix::http::Request &value,
-            const std::vector<std::pair<std::string, std::string>> &params)
-        : value_(value), params_(params) {}
+            const std::vector<std::pair<std::string, std::string>> &params,
+            StreamExchange *stream = nullptr)
+        : value_(value), params_(params), stream_(stream) {}
     [[nodiscard]] std::string_view method() const noexcept { return value_.method; }
     [[nodiscard]] std::string_view target() const noexcept { return value_.target; }
     [[nodiscard]] std::string_view path() const noexcept;
@@ -25,9 +30,27 @@ namespace rix
     [[nodiscard]] std::string_view body() const noexcept
     { return {reinterpret_cast<const char *>(value_.body.data()), value_.body.size()}; }
     [[nodiscard]] std::optional<Json> json_body() const;
+    [[nodiscard]] bool streaming() const noexcept { return stream_ != nullptr; }
+    [[nodiscard]] vix::Result<vix::http::StreamBodyChunk>
+    read_body(std::span<std::byte> buffer)
+    {
+      if (!stream_) return vix::Error{vix::http::invalid_session_state,
+                                      "request is not a streaming route"};
+      return stream_->read_body(buffer);
+    }
+    // Creates only a new destination; a failed or incomplete upload removes it.
+    [[nodiscard]] vix::Result<std::uint64_t> save_to(std::string_view path);
+    void set(std::string key, Json value) { context_.insert_or_assign(std::move(key), std::move(value)); }
+    [[nodiscard]] const Json *context(std::string_view key) const
+    {
+      auto found = context_.find(std::string(key));
+      return found == context_.end() ? nullptr : &found->second;
+    }
 
   private:
     const vix::http::Request &value_;
     const std::vector<std::pair<std::string, std::string>> &params_;
+    std::unordered_map<std::string, Json> context_;
+    StreamExchange *stream_{};
   };
 }

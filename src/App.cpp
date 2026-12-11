@@ -104,11 +104,13 @@ namespace rix
   Response &Response::status(unsigned code)
   {
     if (code < 200 || code > 599) throw std::invalid_argument("invalid HTTP response status");
-    if (code == 204 || code == 304)
-      throw std::invalid_argument("empty no-header responses are unsupported by this Vix SDK");
     value_.status_code = code;
     value_.reason = reason(code);
-    if (code == 205) value_.body.clear();
+    if (code == 204 || code == 205 || code == 304)
+    {
+      value_.body.clear();
+      file_.reset();
+    }
     return *this;
   }
 
@@ -123,8 +125,10 @@ namespace rix
 
   Response &Response::text(std::string_view value)
   {
-    if (value_.status_code == 205) throw std::logic_error("205 response cannot have a body");
+    if (value_.status_code == 204 || value_.status_code == 205 || value_.status_code == 304)
+      throw std::logic_error("response status cannot have a body");
     header("Content-Type", "text/plain; charset=utf-8");
+    file_.reset();
     value_.body.resize(value.size());
     if (!value.empty()) std::memcpy(value_.body.data(), value.data(), value.size());
     return *this;
@@ -132,16 +136,42 @@ namespace rix
 
   Response &Response::json(const Json &value)
   {
-    if (value_.status_code == 205) throw std::logic_error("205 response cannot have a body");
+    if (value_.status_code == 204 || value_.status_code == 205 || value_.status_code == 304)
+      throw std::logic_error("response status cannot have a body");
     const auto encoded = value.dump();
     header("Content-Type", "application/json");
+    file_.reset();
     value_.body.resize(encoded.size());
     if (!encoded.empty()) std::memcpy(value_.body.data(), encoded.data(), encoded.size());
     return *this;
   }
 
-  App &App::add(std::string method, std::string path, WebHandler handler)
+  Response &Response::file(std::string path, std::string content_type)
   {
+    if (value_.status_code == 204 || value_.status_code == 205 || value_.status_code == 304)
+      throw std::logic_error("response status cannot have a body");
+    if (path.empty()) throw std::invalid_argument("file path is empty");
+    header("Content-Type", content_type);
+    value_.body.clear();
+    file_ = FileBody{std::move(path), std::move(content_type)};
+    return *this;
+  }
+
+  App &App::use(Middleware middleware)
+  {
+    if (!middleware) throw std::invalid_argument("middleware is empty");
+    std::lock_guard lock(mutex_);
+    if (running_) throw std::logic_error("middleware cannot change while App is running");
+    middleware_.push_back(std::move(middleware));
+    return *this;
+  }
+
+  App &App::add(std::string method, std::string path, WebHandler handler,
+                std::vector<Middleware> middleware, bool streaming)
+  {
+    if (!handler) throw std::invalid_argument("route handler is empty");
+    for (const auto &item : middleware)
+      if (!item) throw std::invalid_argument("route middleware is empty");
     if (path.empty() || path.front() != '/' || path.find('?') != path.npos ||
         path.find('#') != path.npos || (path.size() > 1 && path.back() == '/'))
       throw std::invalid_argument("route must be a canonical absolute path");
@@ -175,19 +205,16 @@ namespace rix
         { ambiguous = false; break; }
       if (ambiguous) throw std::invalid_argument("ambiguous route pattern");
     }
-    routes_.push_back({std::move(method), std::move(path), std::move(handler)});
+    routes_.push_back({std::move(method), std::move(path), std::move(handler),
+                       std::move(middleware), streaming});
     return *this;
   }
 
-  vix::http::Response App::dispatch(const vix::http::Request &request) const
+  App::Selection App::select(std::string_view method, std::string_view path) const
   {
-    const auto path = std::string_view(request.target).substr(0, request.target.find('?'));
-    if (path.empty() || path.front() != '/')
-      return std::move(Response{}.status(400).text("Bad Request")).take();
+    Selection result;
+    if (path.empty() || path.front() != '/') return result;
     const auto actual = segments(path);
-    bool method_mismatch = false;
-    const Route *selected = nullptr;
-    std::vector<std::pair<std::string, std::string>> selected_params;
     std::size_t selected_specificity = 0;
     for (const auto &route : routes_)
     {
@@ -207,17 +234,42 @@ namespace rix
         else ++specificity;
       }
       if (!match) continue;
-      if (route.method != request.method) { method_mismatch = true; continue; }
-      if (!selected || specificity > selected_specificity)
-      { selected = &route; selected_params = std::move(params); selected_specificity = specificity; }
+      if (route.method != method) { result.method_mismatch = true; continue; }
+      if (!result.route || specificity > selected_specificity)
+      { result.route = &route; result.params = std::move(params); selected_specificity = specificity; }
     }
-    if (selected)
+    return result;
+  }
+
+  Response App::dispatch(const vix::http::Request &request, StreamExchange *stream) const
+  {
+    const auto path = std::string_view(request.target).substr(0, request.target.find('?'));
+    if (path.empty() || path.front() != '/')
+    { Response bad; bad.status(400).text("Bad Request"); return bad; }
+    auto selected = select(request.method, path);
+    if (selected.route)
     {
-      try { return selected->handler(Request{request, selected_params}); }
-      catch (...) { return std::move(Response{}.status(500).text("Internal Server Error")).take(); }
+      try
+      {
+        Request web_request{request, selected.params, stream};
+        const auto global_count = middleware_.size();
+        auto invoke = [&](auto &&self, std::size_t index) -> Response
+        {
+          if (index == global_count + selected.route->middleware.size())
+            return selected.route->handler(web_request);
+          const auto &item = index < global_count
+              ? middleware_[index] : selected.route->middleware[index - global_count];
+          Next next{[&] { return self(self, index + 1); }};
+          return item(web_request, next);
+        };
+        return invoke(invoke, 0);
+      }
+      catch (...) { Response error; error.status(500).text("Internal Server Error"); return error; }
     }
-    return std::move(Response{}.status(method_mismatch ? 405 : 404)
-                     .text(method_mismatch ? "Method Not Allowed" : "Not Found")).take();
+    Response error;
+    error.status(selected.method_mismatch ? 405 : 404)
+         .text(selected.method_mismatch ? "Method Not Allowed" : "Not Found");
+    return error;
   }
 
   vix::Result<ServerStats> App::run(std::uint16_t port)
@@ -231,33 +283,36 @@ namespace rix
       auto opened = HttpConcurrentServer::start(std::move(config));
       if (!opened) return opened.error();
       server = std::make_shared<HttpConcurrentServer>(opened.take());
-      server_ = server;
+      stop_server_ = [server](std::uint32_t wait_ms) { return server->stop(wait_ms); };
+      endpoint_server_ = [server] { return server->local_endpoint(); };
       running_ = true;
     }
-    auto result = server->serve(ConcurrentHandler{[this](const vix::http::Request &req,
-                                                          vix::CancellationToken)
-      -> vix::Result<vix::http::Response> { return dispatch(req); }});
+    auto result = server->serve_stream(StreamingHandler{
+      [this](const vix::http::StreamRequestHead &head, StreamExchange &exchange,
+             vix::CancellationToken) -> vix::Result<void>
+      { return handle_stream(head, exchange); }});
     {
       std::lock_guard lock(mutex_);
       running_ = false;
-      server_.reset();
+      stop_server_ = {};
+      endpoint_server_ = {};
     }
     return result;
   }
 
   vix::Result<void> App::stop(std::uint32_t wait_ms)
   {
-    std::shared_ptr<HttpConcurrentServer> server;
-    { std::lock_guard lock(mutex_); server = server_; }
-    if (!server) return vix::Error{server_stopped, "App is not running"};
-    return server->stop(wait_ms);
+    std::function<vix::Result<void>(std::uint32_t)> stop;
+    { std::lock_guard lock(mutex_); stop = stop_server_; }
+    if (!stop) return vix::Error{server_stopped, "App is not running"};
+    return stop(wait_ms);
   }
 
   vix::Result<vix::network::Endpoint> App::local_endpoint() const
   {
-    std::shared_ptr<HttpConcurrentServer> server;
-    { std::lock_guard lock(mutex_); server = server_; }
-    if (!server) return vix::Error{server_stopped, "App is not running"};
-    return server->local_endpoint();
+    std::function<vix::Result<vix::network::Endpoint>()> endpoint;
+    { std::lock_guard lock(mutex_); endpoint = endpoint_server_; }
+    if (!endpoint) return vix::Error{server_stopped, "App is not running"};
+    return endpoint();
   }
 }

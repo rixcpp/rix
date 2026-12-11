@@ -1,12 +1,12 @@
 #pragma once
 
-#include <vix/json/json.hpp>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <utility>
 
 namespace rix
 {
-  using Json = vix::json::Json;
+  using Json = nlohmann::json;
 
   inline Json json() { return Json::object(); }
 

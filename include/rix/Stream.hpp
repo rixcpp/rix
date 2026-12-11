@@ -36,6 +36,8 @@ namespace rix
     [[nodiscard]] vix::Result<void> write_body(std::span<const std::byte>);
     [[nodiscard]] vix::Result<void> finish_response();
     [[nodiscard]] bool finished() const noexcept { return finished_; }
+    [[nodiscard]] bool request_complete() const noexcept { return request_complete_; }
+    [[nodiscard]] std::size_t chunk_limit() const noexcept { return max_chunk_bytes_; }
 
   private:
     vix::network::Provider *provider_;
@@ -45,6 +47,7 @@ namespace rix
     std::size_t max_chunk_bytes_;
     bool close_after_response_;
     bool finished_{};
+    bool request_complete_{};
   };
 
   using StreamingHandler = std::function<vix::Result<void>(

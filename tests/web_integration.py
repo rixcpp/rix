@@ -4,28 +4,52 @@
 import argparse
 import http.client
 import json
+import hashlib
+import os
 from pathlib import Path
 import re
 import select
+import ssl
+import socket
 import subprocess
+import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PARSER = argparse.ArgumentParser()
 PARSER.add_argument("--development", action="store_true")
+PARSER.add_argument("--https", action="store_true")
 ARGS = PARSER.parse_args()
 MODE = [] if ARGS.development else ["-r"]
 subprocess.run(["vix", "build", "web_contract", *MODE], cwd=ROOT, check=True,
                timeout=90, capture_output=True, text=True)
-process = subprocess.Popen(["vix", "run", "web_contract", *MODE], cwd=ROOT,
+WORK = tempfile.TemporaryDirectory(prefix="rix-web-contract-")
+extra = []
+if ARGS.https:
+    cert, key = Path(WORK.name) / "cert.pem", Path(WORK.name) / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", str(key), "-out", str(cert)], check=True,
+                   timeout=15, capture_output=True)
+    extra = [str(cert), str(key)]
+artifact, partial = Path(WORK.name) / "artifact.bin", Path(WORK.name) / "partial.bin"
+env = dict(os.environ, RIX_TEST_ARTIFACT=str(artifact), RIX_TEST_PARTIAL=str(partial))
+process = subprocess.Popen(["vix", "run", "web_contract", *MODE, "--", *extra], cwd=ROOT,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, text=True)
+                           stderr=subprocess.PIPE, text=True, env=env)
 checks = 0
 try:
-    assert select.select([process.stdout], [], [], 20)[0]
+    assert select.select([process.stdout], [], [], 90 if ARGS.development else 20)[0]
     ready = process.stdout.readline().strip()
     port = int(re.fullmatch(r"LISTENING (\d+)", ready).group(1))
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    if ARGS.https:
+        context = ssl.create_default_context(cafile=str(cert))
+        connection = http.client.HTTPSConnection("localhost", port, timeout=4,
+                                                 context=context)
+    else:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
 
     def check(method, path, status, body=None, headers=None, payload=None):
         global checks
@@ -36,6 +60,9 @@ try:
         if body is not None:
             expected = json.loads(data) if isinstance(body, dict) else data.decode()
             assert expected == body, (path, expected, body)
+        elif status == 400:
+            error = json.loads(data)
+            assert error["error"] == "validation_failed" and error["field"] and error["message"]
         checks += 1
         return response
 
@@ -44,6 +71,8 @@ try:
     response = check("GET", "/health", 200, {"status": "ok"})
     assert response.getheader("Content-Type") == "application/json"
     assert connection.sock is first_socket, "HTTP/1.1 connection was not reused"
+    assert response.getheader("X-Outer") == "done"
+    assert response.getheader("X-Inner") == "done"
     check("GET", "/packages/static", 200, "static")
     check("GET", "/packages/example", 200, {"name": "example"})
     check("POST", "/packages", 201, {"message": "Package published"})
@@ -53,10 +82,56 @@ try:
     check("POST", "/echo", 400, {"error": "invalid JSON"}, payload="{")
     check("GET", "/search?q=hello", 200, {"q": "hello", "header": "yes"},
           headers={"X-Test": "yes"})
+    check("GET", "/empty", 204, "")
+    check("GET", "/unchanged", 304, "")
+    check("GET", "/discard", 204, "")
     check("GET", "/missing", 404, "Not Found")
     check("POST", "/health", 405, "Method Not Allowed")
     check("GET", "/fail", 500, "Internal Server Error")
+    check("GET", "/protected", 401, {"error": "unauthorized"})
+    authorized = check("GET", "/protected", 200, {"trace": "inner"},
+                       headers={"Authorization": "Bearer test"})
+    assert authorized.getheader("X-Authorized") == "yes"
+    check("GET", "/once", 200, "1")
+    check("POST", "/validate", 200, {"name": "example"},
+          payload=json.dumps({"name": "example", "count": 2, "available": True}))
+    for invalid in ("{", "{}", '{"name":7,"count":2,"available":true}',
+                    '{"name":"x","count":101,"available":true}',
+                    '{"name":"x","count":2,"available":"yes"}'):
+        check("POST", "/validate", 400, payload=invalid)
+    check("GET", "/validate/example?tag=stable", 200,
+          {"name": "example", "tag": "stable"})
+    check("GET", "/validate/bad.value?tag=stable", 400)
+    check("GET", "/validate/example?tag=", 400)
     check("GET", "/health", 200, {"status": "ok"})
+    check("POST", "/artifact", 401, {"error": "unauthorized"}, payload=b"denied")
+    check("GET", "/artifact-missing", 404, "Not Found")
+    assert not artifact.exists()
+    payload = bytes(range(256)) * 4096
+    check("POST", "/artifact", 201, {"bytes": len(payload)},
+          headers={"Authorization": "Bearer test",
+                   "Content-Type": "application/octet-stream"}, payload=payload)
+    assert artifact.exists() and artifact.stat().st_size == len(payload)
+    connection.request("GET", "/artifact")
+    downloaded = connection.getresponse()
+    contents = downloaded.read()
+    assert downloaded.status == 200 and contents == payload
+    assert downloaded.getheader("Content-Type") == "application/octet-stream"
+    assert int(downloaded.getheader("Content-Length")) == len(payload)
+    assert hashlib.sha256(contents).digest() == hashlib.sha256(payload).digest()
+    checks += 1
+    interrupted = socket.create_connection(("127.0.0.1", port), timeout=3)
+    if ARGS.https:
+        interrupted = context.wrap_socket(interrupted, server_hostname="localhost")
+    interrupted.sendall(b"POST /partial HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Length: 100000\r\n\r\nshort")
+    interrupted.close()
+    for _ in range(30):
+        if not partial.exists():
+            break
+        time.sleep(0.05)
+    assert not partial.exists(), "incomplete upload was retained"
+    checks += 1
     connection.close()
     process.stdin.write("\n")
     process.stdin.flush()
@@ -67,3 +142,4 @@ finally:
     if process.poll() is None:
         process.kill()
         process.wait(timeout=3)
+    WORK.cleanup()

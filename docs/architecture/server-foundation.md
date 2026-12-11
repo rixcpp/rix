@@ -543,16 +543,15 @@ body; it closes the connection because its framing cannot safely be reused.
 
 ## Essential web layer (2026-12-11)
 
-`App` is a small HTTP application adapter over `HttpConcurrentServer`; it does
+`App` is a small application adapter over the concurrent Server Core; it does
 not own a new listener, scheduler or HTTP parser. Routes are registered before
 `run`, then held immutable while Vix's bounded handler workers invoke them.
 `rix/rix.hpp` is the complete umbrella for every currently integrated Rix
 capability, including HTTPS and streaming. The specialized `Router.hpp`,
 `Request.hpp`, `Response.hpp` and `Json.hpp` headers are self-contained. The
-HTTP-only umbrella consumer retains no OpenSSL runtime dependency. This web
-adapter currently runs HTTP; applications can continue using the existing
-`HttpsConcurrentServer` directly while an HTTPS App entry point remains
-deferred. This separation preserves HTTP-only linkage.
+HTTP-only umbrella consumer retains no OpenSSL runtime dependency. The
+Application infrastructure milestone added `run_https` using the same route
+table and dispatcher as HTTP.
 The one adapter accepts `()`, `(const Request&)` and `(const Request&,
 Response&)`, with `void`, text, `Json`, `Response` and Vix HTTP response
 values. Exceptions become a 500 response without stopping other connections.
@@ -568,16 +567,14 @@ path parameter values are raw encoded text, with no percent-decoding or path
 normalization. `json_body()` parses the bounded buffered body into an owned
 `Json` and returns an empty optional on malformed JSON. `Response` owns its
 status, headers and buffered body; Vix validates and frames the final message.
-JSON uses the installed Vix JSON header and its nlohmann dependency. Ordinary
+JSON now uses the framework-distributed nlohmann 3.11.3 header set. Ordinary
 buffered message limits and connection capacity remain those of Server Core;
-streaming handlers remain a separate explicit API for large bodies.
+streaming handlers are available through `App::stream_post` for large bodies.
 
-The installed Vix `3.0.0-dev.8a39632` buffered serializer rejects an empty
-no-header 204 response as `response headers exceed configured limits`: its
-header-size check assumes at least one header field. The Rix builder rejects
-204 and 304 explicitly for this fixed-SDK milestone, rather than closing the
-client without a response. This is a precise lower-layer limitation for a
-later Vix correction, not a reason to add a second serializer in Rix.
+The earlier Vix `3.0.0-dev.8a39632` buffered serializer rejected empty
+no-header 204/304 responses. Vix commit `75ce757` corrected the header-size
+check and its installed SDK passes both response cases. Rix removed its
+temporary status restriction.
 
 `tests/web_integration.py` exercises the public example signatures through an
 external HTTP client, including a reused socket, route priority, parameters,
@@ -586,6 +583,60 @@ exception. It passed 12 exchanges in Release and 12 with development
 ASan/UBSan. The native `vix test` contract passed; the prior HTTP/HTTPS and
 concurrent workflows passed 24 and 61 observations. Each specialized header
 compiled alone, and the HTTP-only umbrella executable had no OpenSSL
-`DT_NEEDED`. The native package export remains `http`; existing HTTPS Server
-Core and HTTP-only OpenSSL isolation are unaffected. Middleware, validation,
-file transfer and Registry features remain deferred.
+`DT_NEEDED`. The Registry service itself remains deferred.
+
+## Application infrastructure (2026-12-12)
+
+The native package now contains one static `rix` target and a primary `rix`
+export. The former `http` and `https` names are compatibility aliases to that
+same target; they do not identify separate framework distributions or
+versions. The Git lock commit identifies the framework version. The complete
+`rix/rix.hpp` umbrella includes every integrated capability. Specialized
+headers remain self-contained. Rix distributes its nlohmann 3.11.3 headers
+and attribution in the public include root, so a package consumer does not
+need a system JSON header installation. The linker selects static objects
+actually used; an HTTP-only App executable was inspected and had no OpenSSL
+`DT_NEEDED`, even though the unified target supports HTTPS.
+
+`App::run_https` and `App::run` use one route table, middleware list and
+dispatcher. Both use the established bounded `serve_stream` path. Buffered
+routes accumulate no more than the configured buffered body ceiling; a
+`stream_post` route receives the Vix `StreamExchange` directly through its
+request view. Middleware executes outside-to-inside in registration order,
+then unwinds after downstream handling. `Next` cannot be copied or moved and
+rejects a second invocation. A middleware that omits `next()` returns an
+early response. Request context is owned for that exchange only. The
+application and registered callables must outlive `run` and be safe for
+concurrent handler execution.
+
+`Validation` returns the first structured 400 error with a field and message.
+Its JSON checks require an object and do not coerce types. Route and query
+checks validate bounded alphanumeric tokens with hyphens or underscores.
+Application code chooses additional domain rules; there is no schema engine.
+Raw encoded parameter and query text is not automatically URL-decoded.
+
+`Request::save_to` uses Vix Files `create_new`, bounded read/write chunks,
+flush and close; a failed or interrupted upload removes its partial new file.
+`Response::file` opens and sizes an application-chosen existing file before
+sending headers, then sends only bounded chunks through Vix and checks for
+short reads. A missing file produces 404. Vix owns HTTP framing, TLS and cancellation. A transfer error
+after headers retires the connection; it cannot be reported as a successful
+response. The application is responsible for access control, path selection
+and immutable artifact storage. If middleware rejects a streaming upload
+before the body is complete, Rix drains the bounded body before framing the
+response because the current Vix session contract requires a completed body
+before a response. A stalled client remains subject to its finite deadline.
+Multipart, resumable transfers and registry persistence are out of scope.
+
+Settled qualification used installed Vix `3.0.0-dev.75ce7571`. The external
+HTTP client completed 32 Release HTTP, 32 Release HTTPS and 32 development
+HTTPS exchanges, including a reused connection, mixed buffered and streaming
+routes, malformed JSON, missing and invalid values, middleware ordering and
+short circuiting, exact 204/304 responses, a missing file, 1 MiB binary
+upload/download with SHA-256 comparison, and incomplete-upload cleanup. The
+native `vix test` contract passed 1/1, the previous HTTP/HTTPS integration
+workflow passed 24 observations, and concurrent integration passed 61. A
+Release application example built with `cmake` and `ninja` replaced by failing
+commands. An HTTP-only `web_example` has no OpenSSL `DT_NEEDED`. These are
+functional checks within the supported Linux scope, not exhaustive protocol
+or deployment qualification.
