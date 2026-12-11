@@ -1,8 +1,10 @@
 # Server Foundation architecture
 
 Status: Phase 3 resource control implemented and Release/ASan+UBSan validated,
-2026-12-11. HTTPS TSan qualification is blocked by a Vix-only report. The
-Phase 1 sequential and Phase 2 bounded concurrent interfaces remain supported.
+2026-12-11. Focused HTTPS retirement paths also passed against a consistently
+TSan-instrumented Vix SDK. The earlier mixed-instrumentation report remains
+unexplained; universal thread safety is unqualified. The Phase 1 sequential
+and Phase 2 bounded concurrent interfaces remain supported.
 
 ## Vix boundary
 
@@ -282,6 +284,35 @@ race. Rix cannot resolve or suppress it without crossing the read-only Vix
 boundary. This reproducer and its report are evidence for owner review, not
 an expected passing test.
 
+**Consistent-instrumentation follow-up (2026-12-11):** Vix root `d874056`
+was built into an isolated Release `-O1 -g` SDK with `-fsanitize=thread` in
+Network, Concurrency, TLS, HTTP and HTTPS. All five SDK archives contain TSan
+function instrumentation; the Vix-only fixture binary links `libtsan.so.2`
+and uses the isolated SDK-managed SSL/Crypto libraries. The same fixture
+passed 100/100 runs without a report. The permanent driver now accepts a
+prebuilt binary: `python3 tests/vix_https_tsan_retirement.py --binary
+<fully-instrumented-fixture> --iterations 30`; this path passed 30/30 more
+runs. The original default driver path still documents the mixed installed
+SDK observation. A prebuilt binary and its SDK archive instrumentation must
+be verified separately; passing a path to the driver alone is insufficient.
+
+With Rix itself linked to the isolated TSan SDK, `server_contract` passed,
+the concurrent workflow passed three times with 30 runtime observations per
+run, the Phase 1 workflow passed 22 runtime observations, and the resource
+workflow completed six runs. No TSan report appeared. Those workflows use
+directly built examples because the installed Vix CLI selects its own Release
+SDK. Separately, the installed native Vix workflow passed `vix test` 1/1,
+concurrent integration 32 observations, Phase 1 integration 24 observations,
+and the six-run resource workflow with CMake and Ninja blocked. The focused
+Vix Network/TLS lifetime suite passed 7/7 in Debug, Release, ASan+UBSan and
+fully instrumented TSan configurations. The Vix engineering record contains
+the build and operation-lifetime analysis.
+
+No product race was confirmed in the full-instrumentation runs. The exact
+missing synchronization edge, if any, behind the mixed-build reports remains
+unresolved. Managed OpenSSL was not rebuilt with TSan, and these bounded
+workloads do not establish general thread safety or production readiness.
+
 In the Release independent-handshake workload, the responsive HTTPS exchange
 finished in 8.5 ms while the stalled TCP peer remained connected. The earlier
 coupled `https_accept` reproducer measured 0.502 s of admission delay.
@@ -310,7 +341,7 @@ routing, middleware, JSON, database integration, WebSocket and SSE. The
 official Vix Registry application is future work. A production server still
 needs broader load, security and shutdown qualification, plus a policy for
 application handlers that do not cooperate with stop or deadline requests.
-It also needs the Vix HTTPS TSan boundary resolved or qualified, and Vix
+It also needs broader HTTPS TSan qualification, and Vix
 would need a public header-limit error identity if Rix must count over-limit
 headers specifically rather than as generic failed exchanges.
 

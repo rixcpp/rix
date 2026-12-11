@@ -24,9 +24,12 @@ The budget limits accepted sessions; it is distinct from actual RSS.
 and HTTPS sessions, slow clients and handlers, admission limits, failure
 isolation, deadlines, cancellation, shutdown, repeated runs and certificate
 identity. Development ASan+UBSan passed. Phase 3 HTTPS TSan stress produced
-a report in Vix Network/TLS; the same class of report reproduces in a
-Vix-only fixture. Thread-race qualification remains blocked. This is initial
-capability validation, not general production qualification.
+a report when TSan-instrumented Rix was linked to the installed Release Vix
+SDK. Against a consistently TSan-instrumented Vix SDK, the Vix-only fixture
+passed 130 runs and the focused Rix concurrent workflow passed three runs
+without a report. The mixed-build report's exact cause remains unresolved;
+this is initial capability validation, not general thread-safety or production
+qualification.
 Phase 3 Release and development workflows passed 32 concurrent observations
 each, including budget saturation and oversized-message isolation. The
 repeatable Release experiment sampled three HTTP and three HTTPS runs; see the

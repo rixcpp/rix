@@ -16,18 +16,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--binary", type=Path,
+                        help="prebuilt fixture linked against a TSan-instrumented Vix SDK")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     output = args.artifacts or Path(tempfile.mkdtemp(prefix="rix-vix-tsan-"))
     output.mkdir(parents=True, exist_ok=True)
-    binary = output / "vix-https-tsan-retirement"
-    source = root / "tests" / "vix_https_tsan_retirement.cpp"
-    build = subprocess.run(["vix", "build", str(source), "-r",
-                            "-c=-fsanitize=thread", "-l=-fsanitize=thread",
-                            "-o", str(binary)], cwd=root, text=True,
-                           capture_output=True, timeout=90)
-    (output / "build.txt").write_text(build.stdout + build.stderr)
-    assert build.returncode == 0, build.stderr
+    if args.binary:
+        binary = args.binary.resolve(strict=True)
+        (output / "build.txt").write_text(f"Prebuilt fixture: {binary}\n")
+    else:
+        binary = output / "vix-https-tsan-retirement"
+        source = root / "tests" / "vix_https_tsan_retirement.cpp"
+        build = subprocess.run(["vix", "build", str(source), "-r",
+                                "-c=-fsanitize=thread", "-l=-fsanitize=thread",
+                                "-o", str(binary)], cwd=root, text=True,
+                               capture_output=True, timeout=90)
+        (output / "build.txt").write_text(build.stdout + build.stderr)
+        assert build.returncode == 0, build.stderr
 
     cert, key = output / "cert.pem", output / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
