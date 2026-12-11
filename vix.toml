@@ -1,0 +1,50 @@
+format = 1
+
+[project]
+name = "rix"
+cxx-standard = "c++20"
+
+[[targets]]
+name = "rix"
+kind = "static"
+sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp"]
+[targets.includes]
+public = ["include"]
+[targets.sdk]
+public = ["HTTP"]
+
+[[targets]]
+name = "rix_https"
+kind = "static"
+sources = ["src/HttpsServer.cpp"]
+[targets.includes]
+public = ["include"]
+[targets.uses]
+private = ["rix"]
+[targets.sdk]
+public = ["HTTPS"]
+
+[[targets]]
+name = "http_example"
+kind = "executable"
+sources = ["examples/http_server.cpp"]
+[targets.uses]
+private = ["rix"]
+
+[[targets]]
+name = "https_example"
+kind = "executable"
+sources = ["examples/https_server.cpp"]
+[targets.uses]
+private = ["rix_https"]
+
+[[targets]]
+name = "server_contract"
+kind = "executable"
+sources = ["tests/server_contract.cpp"]
+[targets.uses]
+private = ["rix", "rix_https"]
+
+[[tests]]
+name = "server_contract"
+target = "server_contract"

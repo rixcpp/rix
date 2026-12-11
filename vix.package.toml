@@ -1,0 +1,16 @@
+format = 1
+
+[package]
+source = "git"
+
+[integration]
+type = "native-vix"
+include-roots = ["include"]
+
+[[exports]]
+name = "http"
+project-target = "rix"
+
+[[exports]]
+name = "https"
+project-target = "rix_https"
