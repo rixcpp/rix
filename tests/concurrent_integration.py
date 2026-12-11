@@ -54,7 +54,7 @@ def main():
 
     def spawn(https=False, max_active=4, workers=2, pending=2,
               deadline=2000, stop_wait=3000, message_budget=None,
-              keep_alive=None):
+              keep_alive=None, stream=False):
         target = "https_multi_example" if https else "http_multi_example"
         values = ["0", str(max_active), str(workers), str(pending),
                   str(deadline), str(stop_wait)]
@@ -64,6 +64,8 @@ def main():
             values.append(str(message_budget))
         if keep_alive is not None:
             values.append(f"--keep-alive={keep_alive[0]},{keep_alive[1]}")
+        if stream:
+            values.append("--stream")
         proc = subprocess.Popen([args.vix, "run", target, *mode, "--", *values],
                                 cwd=root, env=env, text=True, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -142,15 +144,29 @@ def main():
             headers[name.lower()] = value.strip().lower()
         else:
             raise AssertionError("response headers exceeded test bound")
-        length = int(headers[b"content-length"])
-        assert length <= 65536
         chunks = []
-        remaining = length
-        while remaining:
-            chunk = reader.read(remaining)
-            assert chunk, "response ended before Content-Length"
-            chunks.append(chunk)
-            remaining -= len(chunk)
+        if headers.get(b"transfer-encoding") == b"chunked":
+            total = 0
+            while True:
+                line = reader.readline(100)
+                size = int(line.strip().split(b";", 1)[0], 16)
+                assert size <= 16384 and total + size <= 1024 * 1024
+                if size == 0:
+                    assert reader.readline(8192) == b"\r\n"
+                    break
+                data = reader.read(size)
+                assert len(data) == size and reader.read(2) == b"\r\n"
+                chunks.append(data)
+                total += size
+        else:
+            length = int(headers[b"content-length"])
+            assert length <= 1024 * 1024
+            remaining = length
+            while remaining:
+                chunk = reader.read(remaining)
+                assert chunk, "response ended before Content-Length"
+                chunks.append(chunk)
+                remaining -= len(chunk)
         body = b"".join(chunks)
         return headers, body
 
@@ -631,6 +647,189 @@ def main():
                 reader.close()
             stats = finish(f"{name}-persistent-idle-timeout", proc)
             assert stats["deadlines"] >= 1, stats
+
+        # The streaming handler receives a large body incrementally, and the
+        # response is sent in bounded chunks. Reuse the same connection after
+        # the first stream to verify that framing is fully retired.
+        upload = b"A" * 200000
+        digest = 14695981039346656037
+        for octet in upload:
+            digest = ((digest ^ octet) * 1099511628211) & ((1 << 64) - 1)
+        for name, secure in (("http", False), ("https", True)):
+            proc, port = spawn(https=secure, deadline=5000,
+                               keep_alive=(2, 1000), stream=True)
+            with raw_peer(port, secure) as peer:
+                reader = peer.makefile("rb", buffering=0)
+                peer.sendall(b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Content-Length: 200000\r\n\r\n")
+                for offset in range(0, len(upload), 4096):
+                    peer.sendall(upload[offset:offset + 4096])
+                headers, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                assert headers[b"x-received-bytes"] == b"200000"
+                assert headers[b"x-body-fnv"] == str(digest).encode()
+                assert headers.get(b"connection") != b"close"
+                peer.sendall(b"POST /chunked HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Transfer-Encoding: chunked\r\n\r\n")
+                for offset in range(0, len(upload), 4096):
+                    chunk = upload[offset:offset + 4096]
+                    peer.sendall(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                peer.sendall(b"0\r\n\r\n")
+                headers, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                assert headers[b"transfer-encoding"] == b"chunked"
+                assert headers[b"x-received-bytes"] == b"200000"
+                assert headers[b"x-body-fnv"] == str(digest).encode()
+                assert headers[b"connection"] == b"close"
+                reader.close()
+            wait_retired(proc)
+            stats = finish(f"{name}-stream-reuse", proc)
+            assert stats["accepted"] == stats["completed"] == 1, stats
+
+            proc, port = spawn(https=secure, deadline=5000, stream=True)
+            with raw_peer(port, secure) as peer:
+                peer.sendall(b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Content-Length: 67108865\r\n\r\n")
+                try:
+                    peer.recv(1)
+                except (ConnectionResetError, ssl.SSLError):
+                    pass
+            with raw_peer(port, secure) as peer:
+                peer.sendall(b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Content-Length: 200000\r\n\r\n" + upload[:1000])
+            with raw_peer(port, secure) as peer:
+                reader = peer.makefile("rb", buffering=0)
+                peer.sendall(b"GET /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Connection: close\r\n\r\n")
+                headers, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                assert headers[b"x-received-bytes"] == b"0"
+                reader.close()
+            stats = finish(f"{name}-stream-failure-isolation", proc,
+                           grace_ms=200)
+            assert stats["failed"] >= 2 and stats["completed"] >= 1, stats
+
+            proc, port = spawn(https=secure, deadline=5000,
+                               workers=2, stream=True)
+            baseline = resource_sample(proc)
+            slow = raw_peer(port, secure)
+            slow.sendall(b"GET /large-stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            time.sleep(0.1)
+            loaded = resource_sample(proc)
+            assert loaded["threads"] <= baseline["threads"] + 1, (baseline, loaded)
+            with raw_peer(port, secure) as healthy:
+                reader = healthy.makefile("rb", buffering=0)
+                healthy.sendall(b"GET /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                                b"Connection: close\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                reader.close()
+            slow.close()
+            stats = finish(f"{name}-slow-stream-isolation", proc,
+                           grace_ms=200)
+            assert stats["completed"] >= 1 and stats["peak_active"] >= 2, stats
+
+            proc, port = spawn(https=secure, deadline=800,
+                               max_active=1, stream=True)
+            slow = raw_peer(port, secure)
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            slow.sendall(b"GET /large-stream HTTP/1.1\r\n"
+                         b"Host: localhost\r\n\r\n")
+            timeout = time.monotonic() + 3
+            while current(proc)["deadlines"] == 0:
+                assert time.monotonic() < timeout, "stalled stream exceeded deadline"
+                time.sleep(0.02)
+            slow.close()
+            with raw_peer(port, secure) as healthy:
+                reader = healthy.makefile("rb", buffering=0)
+                healthy.sendall(b"GET /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                                b"Connection: close\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                reader.close()
+            stats = finish(f"{name}-stream-deadline-recovery", proc,
+                           grace_ms=200)
+            assert stats["deadlines"] >= 1 and stats["completed"] >= 1, stats
+
+            proc, port = spawn(https=secure, deadline=3000, stream=True)
+            malformed = [
+                b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"0\r\n\r\nGET /fixed HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Length: 1\r\nContent-Length: 2\r\n\r\nAA",
+                b"GET /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                b"Bad Header: x\r\n\r\n",
+                b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n1\r\nA\n0\r\n\r\n",
+                b"GET /fixed HTTP/1.0\r\nHost: localhost\r\n\r\n",
+                b"POST /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                b"Expect: 100-continue\r\nContent-Length: 200000\r\n\r\n",
+            ]
+            for payload in malformed:
+                with raw_peer(port, secure) as peer:
+                    peer.sendall(payload)
+                    try:
+                        assert not peer.recv(1), "malformed request received a response"
+                    except (ConnectionResetError, ssl.SSLError):
+                        pass
+            with raw_peer(port, secure) as healthy:
+                reader = healthy.makefile("rb", buffering=0)
+                healthy.sendall(b"GET /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                                b"Connection: close\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                reader.close()
+            stats = finish(f"{name}-stream-malformed-framing", proc,
+                           grace_ms=200)
+            assert stats["failed"] >= len(malformed) and stats["completed"] >= 1, stats
+
+            proc, port = spawn(https=secure, max_active=2, workers=1,
+                               pending=0, deadline=1500, stream=True)
+            slow = raw_peer(port, secure)
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            slow.sendall(b"GET /large-stream HTTP/1.1\r\n"
+                         b"Host: localhost\r\n\r\n")
+            timeout = time.monotonic() + 2
+            while current(proc)["running_handlers"] == 0:
+                assert time.monotonic() < timeout, "stream handler did not start"
+                time.sleep(0.01)
+            with raw_peer(port, secure) as rejected:
+                rejected.sendall(b"GET /fixed HTTP/1.1\r\n"
+                                 b"Host: localhost\r\n\r\n")
+                try:
+                    rejected.recv(1)
+                except (ConnectionResetError, ssl.SSLError):
+                    pass
+            slow.close()
+            timeout = time.monotonic() + 2
+            while current(proc)["active"]:
+                assert time.monotonic() < timeout, "stream capacity did not recover"
+                time.sleep(0.02)
+            with raw_peer(port, secure) as healthy:
+                reader = healthy.makefile("rb", buffering=0)
+                healthy.sendall(b"GET /fixed HTTP/1.1\r\nHost: localhost\r\n"
+                                b"Connection: close\r\n\r\n")
+                _, body = read_http_response(reader)
+                assert body == b"B" * 200000
+                reader.close()
+            stats = finish(f"{name}-stream-handler-saturation", proc,
+                           grace_ms=200)
+            assert stats["handler_rejections"] >= 1 and stats["completed"] >= 1, stats
+
+            proc, port = spawn(https=secure, deadline=5000, stream=True)
+            slow = raw_peer(port, secure)
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            slow.sendall(b"GET /large-stream HTTP/1.1\r\n"
+                         b"Host: localhost\r\n\r\n")
+            timeout = time.monotonic() + 2
+            while current(proc)["running_handlers"] == 0:
+                assert time.monotonic() < timeout, "stream handler did not start"
+                time.sleep(0.01)
+            stats = finish(f"{name}-stream-grace-expiration", proc,
+                           grace_ms=50)
+            slow.close()
+            assert stats["cancelled"] >= 1 and stats["completed"] == 0, stats
     finally:
         for proc in live:
             if proc.poll() is None:

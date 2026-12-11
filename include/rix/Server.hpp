@@ -5,6 +5,7 @@
 #include <vix/Result.hpp>
 #include <vix/http/Http.hpp>
 #include <vix/network/Provider.hpp>
+#include <rix/Stream.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +72,11 @@ namespace rix
     bool keep_alive{false}; // Opt in; one exchange remains the default.
     std::size_t max_requests_per_connection{100}; // 1..10000 when enabled.
     std::uint32_t idle_timeout_ms{5000}; // Between exchanges; 1..30000.
+    // Streaming applies only to serve_stream(). Bodies are processed in
+    // caller-owned chunks, with no whole-body allocation by Rix.
+    std::size_t max_stream_request_bytes{64 * 1024 * 1024};
+    std::size_t max_stream_response_bytes{64 * 1024 * 1024};
+    std::size_t stream_chunk_bytes{16384}; // 1..16384.
   };
 
   enum class ServerLifecycle
@@ -127,6 +133,7 @@ namespace rix
     [[nodiscard]] vix::Result<vix::network::Endpoint> local_endpoint() const;
     [[nodiscard]] vix::Result<ServerStats> serve(Handler);
     [[nodiscard]] vix::Result<ServerStats> serve(ConcurrentHandler);
+    [[nodiscard]] vix::Result<ServerStats> serve_stream(StreamingHandler);
     void request_stop() noexcept;
     [[nodiscard]] vix::Result<void> stop(std::uint32_t wait_ms = 5000);
     // Stop admission, allow admitted exchanges to finish for grace_ms, then

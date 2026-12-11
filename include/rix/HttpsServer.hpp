@@ -47,6 +47,7 @@ namespace rix
     [[nodiscard]] vix::Result<vix::network::Endpoint> local_endpoint() const;
     [[nodiscard]] vix::Result<ServerStats> serve(Handler);
     [[nodiscard]] vix::Result<ServerStats> serve(ConcurrentHandler);
+    [[nodiscard]] vix::Result<ServerStats> serve_stream(StreamingHandler);
     void request_stop() noexcept;
     [[nodiscard]] vix::Result<void> stop(std::uint32_t wait_ms = 5000);
     [[nodiscard]] vix::Result<void> stop_gracefully(

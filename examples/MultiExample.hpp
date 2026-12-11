@@ -2,12 +2,16 @@
 
 #include <rix/Server.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,7 +49,7 @@ namespace rix::example
 
   template <typename Server>
   int serve_until_input(Server server, std::string_view healthy,
-                        std::uint32_t stop_wait_ms)
+                        std::uint32_t stop_wait_ms, bool stream = false)
   {
     auto endpoint = server.local_endpoint();
     if (!endpoint) return 2;
@@ -53,7 +57,51 @@ namespace rix::example
     std::atomic<int> run_status{0};
     std::thread serving([&]
     {
-      auto result = server.serve([healthy](const vix::http::Request &request,
+      auto result = stream
+          ? server.serve_stream([](const vix::http::StreamRequestHead &request,
+                                   StreamExchange &exchange,
+                                   vix::CancellationToken)
+                -> vix::Result<void>
+            {
+              std::array<std::byte, 4096> input{};
+              std::size_t received = 0;
+              std::uint64_t digest = 14695981039346656037ULL;
+              for (;;)
+              {
+                auto chunk = exchange.read_body(input);
+                if (!chunk) return chunk.error();
+                if (chunk.value().end) break;
+                for (std::size_t index = 0; index < chunk.value().bytes; ++index)
+                {
+                  digest ^= std::to_integer<unsigned char>(input[index]);
+                  digest *= 1099511628211ULL;
+                }
+                received += chunk.value().bytes;
+              }
+              vix::http::Response response;
+              response.headers.push_back({"X-Received-Bytes",
+                                          std::to_string(received)});
+              response.headers.push_back({"X-Body-Fnv", std::to_string(digest)});
+              const std::size_t response_bytes = request.target == "/large-stream"
+                  ? 16 * 1024 * 1024 : 200000;
+              auto begin = exchange.begin_response(
+                  response, request.target == "/chunked"
+                      ? std::optional<std::uint64_t>{}
+                      : std::optional<std::uint64_t>{response_bytes});
+              if (!begin) return begin.error();
+              std::array<std::byte, 4096> outgoing{};
+              outgoing.fill(std::byte{'B'});
+              for (std::size_t sent = 0; sent < response_bytes;
+                   sent += outgoing.size())
+              {
+                auto write = exchange.write_body(
+                    std::span<const std::byte>{outgoing}.first(
+                        std::min(outgoing.size(), response_bytes - sent)));
+                if (!write) return write.error();
+              }
+              return exchange.finish_response();
+            })
+          : server.serve([healthy](const vix::http::Request &request,
                                            vix::CancellationToken cancellation)
           -> vix::Result<vix::http::Response>
       {
@@ -104,6 +152,8 @@ namespace rix::example
                   << " peak_reserved=" << stats.peak_reserved_message_bytes
                   << " requests_received=" << stats.requests_received
                   << " requests_completed=" << stats.requests_completed << '\n';
+        if (stats.last_error)
+          std::cerr << "LAST_ERROR " << stats.last_error->message() << '\n';
       }
     });
     std::string line;

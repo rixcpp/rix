@@ -49,6 +49,11 @@ namespace rix
     return core_->serve(std::move(handler));
   }
 
+  vix::Result<ServerStats> HttpConcurrentServer::serve_stream(StreamingHandler handler)
+  {
+    return core_->serve_stream(std::move(handler));
+  }
+
   void HttpConcurrentServer::request_stop() noexcept { core_->request_stop(); }
 
   vix::Result<void> HttpConcurrentServer::stop(std::uint32_t wait_ms)

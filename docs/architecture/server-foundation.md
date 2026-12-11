@@ -335,9 +335,10 @@ source with `vix build tests/vix_https_accept_limit.cpp -o <output>` and run
 with a certificate chain and key. The new Vix public API and tests are recorded
 separately in the Vix engineering record.
 
-**Unqualified or planned:** persistent HTTP connections, streaming, full
-streaming backpressure, production concurrency and multiplatform behavior,
-routing, middleware, JSON, database integration, WebSocket and SSE. The
+**Unqualified or planned at the Phase 3 baseline:** persistent HTTP
+connections, streaming, full streaming backpressure, production concurrency
+and multiplatform behavior, routing, middleware, JSON, database integration,
+WebSocket and SSE. The
 official Vix Registry application is future work. A production server still
 needs broader load, security and shutdown qualification, plus a policy for
 application handlers that do not cooperate with stop or deadline requests.
@@ -398,9 +399,9 @@ engineering evidence. Statuses refer to validated behavior, not just code.
 | --- | --- | --- |
 | S1 Graceful shutdown | Validated for one-exchange sessions | HTTP/HTTPS Release and ASan+UBSan workflows: 39 observations each; full TSan: 37 runtime observations; contract tests pass. Persistent and streaming shutdown cases remain dependent on S2–S3. |
 | S2 Persistent sessions | In progress | S1; isolated Vix candidate and Rix Release and full TSan integrations each pass 45 observations, including HTTP/HTTPS pipelining, fragmentation, idle expiry and same-connection request counts. Installed SDK gate remains. |
-| S3 Streaming | Pending | S2; private Vix parser supports bounded incremental bodies, but public protocol session operations remain buffered. |
-| S4 Backpressure and budgets | Pending | S3; verify producer suspension and aggregate owned-buffer limits. |
-| S5 Protocol and lifecycle security | Pending | S2–S4; malformed framing, TLS retirement, cancellation and fully instrumented sanitizer regressions. |
+| S3 Streaming | In progress | S2; Vix public persistent sessions now expose incremental head/body and fixed/chunked response operations. Rix `serve_stream` passes isolated Release and full TSan HTTP/HTTPS integration. Native installed SDK and broader transfer regressions remain. |
+| S4 Backpressure and budgets | In progress | S3; synchronous bounded Vix operations suspend each handler worker on network pressure. Slow-reader deadline and recovery pass; all handler workers can still be occupied by slow streams, so admission rejection is the bounded saturation policy. |
+| S5 Protocol and lifecycle security | In progress | S2–S4; malformed framing and subsequent healthy requests pass in isolated Release and TSan. Broader corpus, TLS retirement and installed sanitizers remain. |
 | S6 Production qualification | Pending | S1–S5; representative Release workloads and independent deployment. |
 | S7 Server Core completion | Pending | S1–S6; consolidate public contracts, examples, package exports and remaining limits. |
 
@@ -429,8 +430,8 @@ first byte. HTTP and HTTPS share this protocol driver; HTTPS retains one
 channel for the connection and sends the existing authenticated close alert
 when Vix closes after a response. `Connection: close` and the configured
 request count end reuse. Existing one-exchange Rix and Vix APIs remain
-available. Public buffered bodies remain capped at 64 KiB; streaming and
-large transfers are future gates.
+available. Public buffered bodies remain capped at 64 KiB; the subsequent
+streaming candidate is described below.
 
 The isolated Release Vix SDK candidate and directly linked Rix harness passed
 45 concurrent integration observations for HTTP and HTTPS, including actual
@@ -439,3 +440,59 @@ deadline separation. The same workflow and contract test passed with a fully
 TSan-instrumented Vix and Rix build. Vix Release CTest passed 75/75, Debug
 73/73, and ASan/UBSan 73/73. The candidate is not installed yet; native Vix
 package qualification remains open.
+
+## Incremental streaming candidate and backpressure boundary
+
+`serve_stream(StreamingHandler)` is available on both concurrent server types.
+It keeps the existing fixed Vix Concurrency worker pool and connection
+orchestration. Once Vix has parsed a request head, one admitted handler owns a
+`StreamExchange` for that exchange. `read_body` writes into a caller-owned span
+of at most `stream_chunk_bytes` (default 16 KiB). The handler must read to the
+end marker before beginning a response. `begin_response` declares a known
+Content-Length or selects chunked framing; `write_body` copies at most one
+16 KiB chunk into a Vix operation; `finish_response` verifies complete fixed
+length or transmits the final chunk. A handler returning before successful
+finish is a failed exchange and its connection is retired. The exchange object
+must not outlive the handler invocation. Existing buffered handlers remain
+available and unchanged.
+
+`max_stream_request_bytes` and `max_stream_response_bytes` default to 64 MiB,
+with a validated range of 1 byte through 1 GiB. These are cumulative protocol
+body ceilings, not memory allocations. The Vix parser retains at most its
+128 KiB staging budget; Rix reserves at least that staging budget plus two
+configured chunks per admitted streaming connection. The existing
+`max_reserved_message_bytes` may reduce streaming admission capacity and must
+cover at least one such reservation. The parser, TLS implementation, kernel
+socket buffers and application-owned spans have separate ownership. Rix does
+not claim an RSS limit.
+
+Each stream read or write awaits completion of an existing Vix Network
+operation. A slow downstream reader therefore blocks the producing handler
+worker once the socket buffers fill. Fixed workers and bounded pending work
+prevent a thread per connection or unbounded queue. One slow reader did not
+block an unrelated request with two workers in the recorded workload. If all
+workers are occupied, another handler is rejected according to the existing
+bounded capacity policy. Arbitrary application handlers remain cooperatively
+cancellable only. Network operations retain finite deadlines, and a failed
+or cancelled partial response is never counted as completed.
+
+The isolated Release and consistently instrumented TSan concurrent workflows
+passed 59 observations each, including 200 KiB uploads, fixed and chunked
+200 KiB downloads, same-connection reuse, oversized and truncated uploads,
+slow-reader isolation, send deadline recovery, handler saturation, graceful
+stream cancellation after grace expiry, and six
+malformed framing cases per protocol followed by a healthy request. The
+Release resource script ran three 16 MiB upload samples per protocol: HTTP
+peak RSS was 4,872–4,880 KiB and HTTPS was 12,396–12,512 KiB, with eight
+threads and six descriptors at retirement. Large-exchange times were
+175–339 ms HTTP and 227–297 ms HTTPS. These loopback observations include
+client scheduling and do not establish general throughput or memory bounds.
+The exact software, hardware, workload and per-run observations are captured
+by `tests/stream_resource_experiment.py` in its JSON output.
+
+The current protocol subset requires HTTP/1.1. Upgrade, successful CONNECT
+tunneling and request expectations (including 100-continue) are unsupported;
+the connection is retired on these requests. Malformed or ambiguous framing,
+an incomplete body and early TLS closure also retire the connection. This
+candidate does not produce a 4xx response before draining a rejected request
+body; it closes the connection because its framing cannot safely be reused.

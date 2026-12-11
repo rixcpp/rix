@@ -309,6 +309,53 @@ namespace rix::detail
         stats_.lifecycle = ServerLifecycle::Running;
       }
 
+      return serve_loop();
+    }
+
+    vix::Result<ServerStats> serve_stream(StreamingHandler handler)
+    {
+      if (!handler) return vix::Error{invalid_handler, "server stream handler is empty"};
+      std::shared_ptr<const StreamingHandler> owned;
+      try { owned = std::make_shared<const StreamingHandler>(std::move(handler)); }
+      catch (...) { return vix::Error{vix::network::resource_exhausted,
+                                     "cannot allocate stream handler"}; }
+      {
+        std::lock_guard lock(mutex_);
+        if (started_) return vix::Error{server_already_running, "server can serve only once"};
+        if (stopping_.load(std::memory_order_acquire) || cleanup_started_)
+          return vix::Error{server_stopped, "server is stopping"};
+        auto stream_limits = config_.limits;
+        stream_limits.request_body_bytes = config_.max_stream_request_bytes;
+        stream_limits.response_body_bytes = config_.max_stream_response_bytes;
+        stream_limits.total_decoded_message_bytes =
+            config_.max_stream_request_bytes + config_.limits.header_bytes +
+            config_.limits.start_line_bytes + config_.limits.trailer_bytes;
+        stream_limits.serialized_message_bytes =
+            stream_limits.total_decoded_message_bytes + 65536;
+        const auto stream_reservation = std::max(message_reservation_,
+            std::size_t{131072} + 2 * config_.stream_chunk_bytes);
+        auto stream_capacity = admission_capacity_;
+        if (config_.max_reserved_message_bytes != 0)
+          stream_capacity = std::min(stream_capacity,
+              config_.max_reserved_message_bytes / stream_reservation);
+        if (stream_capacity == 0)
+          return vix::Error{invalid_configuration,
+                            "message budget cannot admit one streaming connection"};
+        stream_limits_ = stream_limits;
+        message_reservation_ = stream_reservation;
+        admission_capacity_ = stream_capacity;
+        stream_handler_ = std::move(owned);
+        streaming_mode_ = true;
+        started_ = true;
+        stats_.lifecycle = ServerLifecycle::Running;
+      }
+      return serve_loop();
+    }
+
+  private:
+    vix::Result<ServerStats> serve_loop()
+    {
+
       std::optional<vix::Error> fatal;
       for (;;)
       {
@@ -323,7 +370,7 @@ namespace rix::detail
         }
         AcceptorOptions options;
         options.operation.cancellation = accept_stop_source_.token();
-        options.limits = config_.limits;
+        options.limits = streaming_mode_ ? stream_limits_ : config_.limits;
         auto prepared = acceptor_(provider_, listener_, std::move(options));
         if (!prepared)
         {
@@ -507,7 +554,8 @@ namespace rix::detail
         slot->enter(Slot::Phase::Handshaking);
         AcceptorOptions options;
         options.operation = {owner->session_stop_source_.token(), slot->deadline};
-        options.limits = owner->config_.limits;
+        options.limits = owner->streaming_mode_ ? owner->stream_limits_
+                                                 : owner->config_.limits;
         auto prepared = owner->negotiator_(owner->provider_, std::move(connection),
                                             std::move(options));
         if (!prepared)
@@ -551,6 +599,12 @@ namespace rix::detail
     static Detached process_session(std::shared_ptr<ConcurrentCore> owner,
                                     std::shared_ptr<Slot> slot, Session session)
     {
+      if (owner->streaming_mode_)
+      {
+        (void)process_stream_session(std::move(owner), std::move(slot),
+                                     std::move(session));
+        co_return;
+      }
       try
       {
         std::size_t exchanges = 0;
@@ -733,6 +787,169 @@ namespace rix::detail
       }
     }
 
+    static Detached process_stream_session(std::shared_ptr<ConcurrentCore> owner,
+                                           std::shared_ptr<Slot> slot,
+                                           Session session)
+    {
+      try
+      {
+        auto connection = std::make_shared<Session>(std::move(session));
+        std::size_t exchanges = 0;
+        for (;;)
+        {
+          if (exchanges != 0 && owner->stopping_.load(std::memory_order_acquire))
+          {
+            connection->close();
+            owner->retire(slot, std::nullopt);
+            co_return;
+          }
+          const auto request_deadline = exchanges == 0
+              ? std::optional<vix::Deadline>{slot->deadline}
+              : vix::Deadline::try_after(vix::MonotonicClock::now(),
+                    vix::Duration::milliseconds(owner->config_.operation_timeout_ms));
+          const auto idle_deadline = exchanges == 0
+              ? std::optional<vix::Deadline>{}
+              : vix::Deadline::try_after(vix::MonotonicClock::now(),
+                    vix::Duration::milliseconds(owner->config_.idle_timeout_ms));
+          if (!request_deadline || (exchanges != 0 && !idle_deadline))
+          {
+            connection->close();
+            owner->retire(slot, vix::Error{invalid_configuration,
+                                           "cannot establish stream deadline"});
+            co_return;
+          }
+          slot->enter(Slot::Phase::Receiving);
+          auto prepared = connection->receive_request_head(
+              {owner->session_stop_source_.token(), *request_deadline},
+              idle_deadline);
+          if (!prepared)
+          {
+            connection->close();
+            owner->retire(slot, prepared.error());
+            co_return;
+          }
+          auto received = co_await prepared.take();
+          if (received.status() != vix::CompletionStatus::Success)
+          {
+            connection->close();
+            if (exchanges != 0 && received.status() == vix::CompletionStatus::Failure &&
+                received.error().identity() == vix::network::peer_closed)
+              owner->retire(slot, std::nullopt);
+            else
+              owner->retire(slot, received.status() == vix::CompletionStatus::Cancelled
+                  ? vix::Error{operation_cancelled, "stream receive was cancelled"}
+                  : received.error());
+            co_return;
+          }
+          auto head = received.take();
+          {
+            std::lock_guard lock(owner->mutex_);
+            ++owner->stats_.requests_received;
+          }
+          const auto exchange_deadline = exchanges == 0
+              ? request_deadline
+              : vix::Deadline::try_after(vix::MonotonicClock::now(),
+                    vix::Duration::milliseconds(owner->config_.operation_timeout_ms));
+          if (!exchange_deadline)
+          {
+            connection->close();
+            owner->retire(slot, vix::Error{invalid_configuration,
+                                           "cannot establish stream execution deadline"});
+            co_return;
+          }
+          const bool close_after = !owner->config_.keep_alive ||
+              exchanges + 1 >= owner->config_.max_requests_per_connection ||
+              owner->stopping_.load(std::memory_order_acquire);
+          auto exchange = std::make_shared<StreamExchange>(
+              owner->provider_, connection, owner->session_stop_source_.token(),
+              *exchange_deadline, owner->config_.stream_chunk_bytes, close_after);
+          slot->enter(Slot::Phase::HandlerQueued);
+          auto submitted = owner->handlers_.submit(
+              vix::concurrency::WorkOptions{*exchange_deadline},
+              [handler = owner->stream_handler_, slot, head = std::move(head), exchange]
+              (vix::concurrency::WorkContext &context) mutable
+                  -> vix::Result<vix::http::Response>
+              {
+                slot->handler_running();
+                struct Finished
+                {
+                  std::shared_ptr<Slot> owner;
+                  ~Finished() { owner->handler_finished(); }
+                } finished{slot};
+                if (context.stop_requested())
+                  return vix::Error{operation_cancelled,
+                                    "stream handler was cancelled before execution"};
+                auto handled = (*handler)(head, *exchange,
+                                          context.cancellation_token());
+                if (!handled) return handled.error();
+                if (!exchange->finished())
+                  return vix::Error{vix::http::invalid_session_state,
+                                    "stream handler returned without finishing response"};
+                return vix::http::Response{};
+              });
+          if (!submitted)
+          {
+            owner->record_handler_rejection();
+            connection->close();
+            owner->retire(slot, submitted.error());
+            co_return;
+          }
+          auto work = submitted.take();
+          slot->handler_submitted();
+          {
+            std::lock_guard lock(slot->mutex);
+            slot->work = work;
+          }
+          if (owner->cancellation_requested_.load(std::memory_order_acquire))
+            (void)work.request_cancel();
+          auto handled = co_await HandlerAwaiter{std::move(work)};
+          {
+            std::lock_guard lock(slot->mutex);
+            slot->work.reset();
+          }
+          if (!handled)
+          {
+            connection->close();
+            owner->retire(slot, handled.error());
+            co_return;
+          }
+          auto outcome = handled.take();
+          if (outcome.status() != vix::CompletionStatus::Success)
+          {
+            connection->close();
+            owner->retire(slot, outcome.status() == vix::CompletionStatus::Cancelled
+                ? vix::Error{operation_cancelled, "stream handler was cancelled"}
+                : outcome.error());
+            co_return;
+          }
+          {
+            std::lock_guard lock(owner->mutex_);
+            ++owner->stats_.requests_completed;
+          }
+          ++exchanges;
+          if (close_after || !connection->ready_for_request() ||
+              owner->stopping_.load(std::memory_order_acquire))
+          {
+            connection->close();
+            owner->retire(slot, std::nullopt);
+            co_return;
+          }
+        }
+      }
+      catch (const std::exception &exception)
+      {
+        session.close();
+        owner->retire(slot, vix::Error{vix::network::resource_exhausted,
+                                      exception.what()});
+      }
+      catch (...)
+      {
+        session.close();
+        owner->retire(slot, vix::Error{vix::network::resource_exhausted,
+                                      "unexpected streaming orchestration exception"});
+      }
+    }
+
     void count_rejection_or_deadline(const vix::Error &error)
     {
       const auto identity = error.identity();
@@ -800,6 +1017,9 @@ namespace rix::detail
     vix::CancellationSource accept_stop_source_;
     vix::CancellationSource session_stop_source_;
     std::shared_ptr<const ConcurrentHandler> handler_;
+    std::shared_ptr<const StreamingHandler> stream_handler_;
+    vix::http::Limits stream_limits_{};
+    bool streaming_mode_{};
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::unordered_map<std::uint64_t, std::shared_ptr<Slot>> slots_;
@@ -826,6 +1046,14 @@ namespace rix::detail
         config.max_requests_per_connection > 10000)
       return vix::Error{invalid_configuration,
                         "invalid persistent-session timeout or request count"};
+    constexpr std::size_t maximum_stream_body = 1024ULL * 1024ULL * 1024ULL;
+    if (config.max_stream_request_bytes == 0 ||
+        config.max_stream_request_bytes > maximum_stream_body ||
+        config.max_stream_response_bytes == 0 ||
+        config.max_stream_response_bytes > maximum_stream_body ||
+        config.stream_chunk_bytes == 0 || config.stream_chunk_bytes > 16384)
+      return vix::Error{invalid_configuration,
+                        "invalid streaming body or chunk capacity"};
     auto limits = validate_message_limits(config.limits);
     if (!limits) return limits.error();
     const auto decoded = config.limits.total_decoded_message_bytes;

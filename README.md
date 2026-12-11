@@ -46,8 +46,8 @@ and results.
 return `shutdown_incomplete` while a running handler finishes. Handlers cannot
 be forcibly terminated. An accepted connection or pending TLS handshake
 occupies a bounded slot; excess connections wait in the configured OS listen
-backlog. No persistent sessions, streaming, routing or unbounded queue is
-exposed.
+backlog. Persistent sessions and streaming are available through the
+concurrent servers; routing and unbounded queues are outside this scope.
 
 **Planned:** further interoperability and shutdown qualification and
 the additional web application facilities needed by the official Vix Registry. See
@@ -130,6 +130,24 @@ and `idle_timeout_ms` bound reuse. An idle persistent connection holds one
 connection slot but no handler slot; request counts are separate from
 connection counts in `ServerStats`. Buffered request and response bodies
 retain the current 64 KiB Vix public limit.
+
+For larger transfers, `serve_stream(StreamingHandler)` starts application
+work after request headers. `StreamExchange::read_body` consumes bounded
+chunks; `begin_response`, `write_body` and `finish_response` produce a fixed
+length or chunked response. For example:
+
+```cpp
+config.max_stream_request_bytes = 64 * 1024 * 1024;
+config.max_stream_response_bytes = 64 * 1024 * 1024;
+config.stream_chunk_bytes = 16 * 1024;
+```
+
+Streaming handlers run on the fixed Vix Concurrency workers and must complete
+the request body before responding. Slow network reads or writes can occupy a
+worker until their finite deadline. Admission and pending work stay bounded;
+when all workers are occupied, additional handlers may be rejected. See the
+architecture record for cancellation, memory ownership and the currently
+unsupported HTTP protocol features.
 
 This is reserved logical capacity, not allocated memory or a process RSS
 limit. Vix HTTP validates configured message sizes and header counts; Rix

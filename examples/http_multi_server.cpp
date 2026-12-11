@@ -6,14 +6,24 @@
 
 int main(int argc, char **argv)
 {
-  const bool keep_alive = argc >= 8 &&
-      std::string_view{argv[argc - 1]}.starts_with("--keep-alive");
-  const int numeric_argc = argc - (keep_alive ? 1 : 0);
+  bool stream = false;
+  std::string_view keep_alive;
+  int numeric_argc = argc;
+  while (numeric_argc > 1)
+  {
+    const std::string_view option{argv[numeric_argc - 1]};
+    if (option == "--stream" && !stream) stream = true;
+    else if (option.starts_with("--keep-alive") && keep_alive.empty())
+      keep_alive = option;
+    else break;
+    --numeric_argc;
+  }
   if (numeric_argc != 7 && numeric_argc != 8)
   {
     std::cerr << "usage: http_multi_example <port> <max-active> <workers> "
                  "<pending-handlers> <deadline-ms> <stop-wait-ms> "
-                 "[message-budget-bytes] [--keep-alive[=max-requests,idle-ms]]\n";
+                 "[message-budget-bytes] [--keep-alive[=max-requests,idle-ms]] "
+                 "[--stream]\n";
     return 2;
   }
   std::uint32_t values[6]{};
@@ -26,7 +36,8 @@ int main(int argc, char **argv)
   config.handler_workers = values[2];
   config.pending_handlers = values[3];
   config.operation_timeout_ms = values[4];
-  if (keep_alive && !rix::example::configure_keep_alive(argv[argc - 1], config)) return 2;
+  if (!keep_alive.empty() &&
+      !rix::example::configure_keep_alive(keep_alive, config)) return 2;
   std::uint32_t budget{};
   if (numeric_argc == 8 && !rix::example::number(argv[7], budget)) return 2;
   if (numeric_argc == 8) config.max_reserved_message_bytes = budget;
@@ -36,5 +47,6 @@ int main(int argc, char **argv)
     std::cerr << created.error().message() << '\n';
     return 2;
   }
-  return rix::example::serve_until_input(created.take(), "RIX_MULTI_OK", values[5]);
+  return rix::example::serve_until_input(
+      created.take(), "RIX_MULTI_OK", values[5], stream);
 }
