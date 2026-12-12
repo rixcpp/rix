@@ -134,6 +134,7 @@ namespace rix
         if (!reset) return reset.error();
       }
     }
+    auto completion = std::move(response).take_completion();
     auto wire = std::move(response).take();
     auto body = std::move(wire.body);
     wire.body.clear();
@@ -168,6 +169,9 @@ namespace rix
         if (!written) return written.error();
       }
     }
-    return exchange.finish_response();
+    auto finished = exchange.finish_response();
+    if (finished && completion)
+      try { completion(); } catch (...) {}
+    return finished;
   }
 }

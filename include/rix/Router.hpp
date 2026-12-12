@@ -55,6 +55,9 @@ namespace rix
     template <class F, class... M> App &del(std::string path, F &&handler, M &&...middleware)
     { return add("DELETE", std::move(path), adapt(std::forward<F>(handler)),
                  {Middleware(std::forward<M>(middleware))...}); }
+    template <class F, class... M> App &options(std::string path, F &&handler, M &&...middleware)
+    { return add("OPTIONS", std::move(path), adapt(std::forward<F>(handler)),
+                 {Middleware(std::forward<M>(middleware))...}); }
     template <class F, class... M> App &stream_post(
         std::string path, F &&handler, M &&...middleware)
     { return add("POST", std::move(path), adapt(std::forward<F>(handler)),

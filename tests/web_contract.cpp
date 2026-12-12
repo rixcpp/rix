@@ -61,6 +61,9 @@ int main(int argc, char **argv)
     return response;
   });
   std::atomic<int> calls{0};
+  std::atomic<int> completed_transfers{0};
+  app.get("/completed-transfers", [&completed_transfers]
+  { return rix::json("count", completed_transfers.load()); });
   app.get("/once", [&calls] { return std::to_string(++calls); },
   [](rix::Request &, rix::Next &next)
   {
@@ -101,8 +104,12 @@ int main(int argc, char **argv)
       { rix::Response denied; denied.status(401).json("error", "unauthorized"); return denied; }
       return next();
     });
-    app.get("/artifact", [path]() -> rix::Response
-    { rix::Response response; return response.file(path); });
+    app.get("/artifact", [path, &completed_transfers]() -> rix::Response
+    {
+      rix::Response response;
+      return response.file(path).on_complete([&completed_transfers]
+      { completed_transfers.fetch_add(1); });
+    });
     app.get("/artifact-missing", [path]() -> rix::Response
     { rix::Response response; return response.file(path + ".missing"); });
   }

@@ -106,6 +106,7 @@ try:
     check("GET", "/health", 200, {"status": "ok"})
     check("POST", "/artifact", 401, {"error": "unauthorized"}, payload=b"denied")
     check("GET", "/artifact-missing", 404, "Not Found")
+    check("GET", "/completed-transfers", 200, {"count": 0})
     assert not artifact.exists()
     payload = bytes(range(256)) * 4096
     check("POST", "/artifact", 201, {"bytes": len(payload)},
@@ -120,6 +121,7 @@ try:
     assert int(downloaded.getheader("Content-Length")) == len(payload)
     assert hashlib.sha256(contents).digest() == hashlib.sha256(payload).digest()
     checks += 1
+    check("GET", "/completed-transfers", 200, {"count": 1})
     interrupted = socket.create_connection(("127.0.0.1", port), timeout=3)
     if ARGS.https:
         interrupted = context.wrap_socket(interrupted, server_hostname="localhost")

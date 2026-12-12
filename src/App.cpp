@@ -43,6 +43,7 @@ namespace rix
       case 200: return "OK";
       case 201: return "Created";
       case 202: return "Accepted";
+      case 302: return "Found";
       case 204: return "No Content";
       case 400: return "Bad Request";
       case 401: return "Unauthorized";

@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <optional>
+#include <functional>
 #include <utility>
 
 namespace rix
@@ -24,6 +25,11 @@ namespace rix
     Response &json(const Json &value);
     Response &file(std::string path,
                    std::string content_type = "application/octet-stream");
+    // Called once only after the complete response has been sent successfully.
+    // The callback must be short and must not throw; failures are isolated from
+    // the already completed client exchange.
+    Response &on_complete(std::function<void()> callback)
+    { completion_ = std::move(callback); return *this; }
     template <class Key, class Value, class... Rest>
     Response &json(Key &&key, Value &&value, Rest &&...rest)
     { return json(rix::json(std::forward<Key>(key), std::forward<Value>(value),
@@ -31,9 +37,12 @@ namespace rix
     [[nodiscard]] vix::http::Response take() && { return std::move(value_); }
     [[nodiscard]] const FileBody *file_body() const noexcept
     { return file_ ? &*file_ : nullptr; }
+    [[nodiscard]] std::function<void()> take_completion() &&
+    { return std::move(completion_); }
 
   private:
     vix::http::Response value_{};
     std::optional<FileBody> file_{};
+    std::function<void()> completion_{};
   };
 }
