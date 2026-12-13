@@ -136,6 +136,20 @@ namespace rix
     }
     auto completion = std::move(response).take_completion();
     auto wire = std::move(response).take();
+    // Ordinary buffered replies already own their body. Vix can frame and
+    // transmit a bounded reply as one operation, avoiding a tiny header write
+    // followed by a second write stalled behind the peer's delayed ACK.
+    if (!planned_file && wire.body.size() <= config_.stream_chunk_bytes)
+    {
+      auto sent = exchange.try_send_buffered_response(wire);
+      if (!sent) return sent.error();
+      if (sent.value())
+      {
+        if (completion)
+          try { completion(); } catch (...) {}
+        return vix::Result<void>::success();
+      }
+    }
     auto body = std::move(wire.body);
     wire.body.clear();
     if (!planned_file) length = body.size();

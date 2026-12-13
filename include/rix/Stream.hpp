@@ -40,6 +40,11 @@ namespace rix
     [[nodiscard]] std::size_t chunk_limit() const noexcept { return max_chunk_bytes_; }
 
   private:
+    friend class App;
+    // false means Vix's aggregate buffered-message ceiling requires the
+    // existing bounded streaming path; no response bytes were sent.
+    [[nodiscard]] vix::Result<bool>
+    try_send_buffered_response(const vix::http::Response &);
     vix::network::Provider *provider_;
     std::shared_ptr<vix::http::PersistentServerSession> session_;
     vix::CancellationToken cancellation_;

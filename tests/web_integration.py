@@ -73,6 +73,15 @@ try:
     assert connection.sock is first_socket, "HTTP/1.1 connection was not reused"
     assert response.getheader("X-Outer") == "done"
     assert response.getheader("X-Inner") == "done"
+    if not ARGS.https:
+        # A buffered reply must not stall its body behind the peer's delayed
+        # ACK on a persistent connection. The former split head/body writes
+        # took about 41 ms for every exchange on Linux loopback.
+        started = time.monotonic()
+        for _ in range(32):
+            check("GET", "/", 200, "Hello from Rix!")
+            assert connection.sock is first_socket
+        assert time.monotonic() - started < 1.0, "persistent buffered replies stalled"
     check("GET", "/packages/static", 200, "static")
     check("GET", "/packages/example", 200, {"name": "example"})
     check("POST", "/packages", 201, {"message": "Package published"})

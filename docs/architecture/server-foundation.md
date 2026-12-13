@@ -418,6 +418,14 @@ The concurrent HTTP and HTTPS servers can opt into serial HTTP/1.1 reuse with
 `idle_timeout_ms`. The default remains one exchange per connection. One
 admitted connection retains one slot across requests; a completed exchange
 releases its request, response, and handler work before the next receive.
+For App routes with an already buffered response no larger than the configured
+stream chunk, Rix uses Vix's bounded whole-response operation so headers and
+body can be transmitted together. If Vix's aggregate serialized-message
+ceiling rejects that operation before transmission, Rix retains the existing
+bounded streaming path. File transfers and larger responses continue to stream.
+Vix Network configures TCP_NODELAY on connected and accepted TCP sockets, so
+small streaming writes cannot wait for a peer's delayed ACK. These policies
+do not change connection admission, handler capacity, or streaming budgets.
 Idle persistent connections hold no handler slot. `ServerStats` now records
 received and completed requests separately from accepted and retired
 connections. A graceful stop closes admission and prevents another exchange

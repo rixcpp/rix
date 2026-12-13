@@ -90,4 +90,21 @@ namespace rix
     if (finished) finished_ = true;
     return finished;
   }
+
+  vix::Result<bool> StreamExchange::try_send_buffered_response(
+      const vix::http::Response &response)
+  {
+    auto prepared = session_->send_response(
+        response, options_for(cancellation_, deadline_), close_after_response_);
+    if (!prepared)
+    {
+      if (prepared.error().identity() == vix::http::message_too_large)
+        return false;
+      return prepared.error();
+    }
+    auto sent = complete_void(*provider_, prepared.take());
+    if (!sent) return sent.error();
+    finished_ = true;
+    return true;
+  }
 }
