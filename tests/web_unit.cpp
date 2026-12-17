@@ -64,6 +64,31 @@ int main()
   try { (void)rix::cors(invalid_cors); }
   catch (const std::invalid_argument &) { rejected_cors = true; }
   CHECK(rejected_cors);
+
+  rix::Response cookies;
+  cookies.cookie("a", "one").cookie("b", "two");
+  auto cookie_wire = std::move(cookies).take();
+  CHECK(cookie_wire.headers.size() == 2);
+  CHECK(cookie_wire.headers[0].name == "Set-Cookie");
+  CHECK(cookie_wire.headers[1].name == "Set-Cookie");
+  bool invalid_cookie = false;
+  try { rix::Response bad; bad.cookie("bad\r\nname", "value"); }
+  catch (const std::invalid_argument &) { invalid_cookie = true; }
+  CHECK(invalid_cookie);
+  invalid_cookie = false;
+  try { rix::Response bad; bad.cookie("name", "bad;value"); }
+  catch (const std::invalid_argument &) { invalid_cookie = true; }
+  CHECK(invalid_cookie);
+  invalid_cookie = false;
+  try
+  {
+    rix::CookieOptions options;
+    options.same_site = rix::SameSite::None;
+    rix::Response bad;
+    bad.cookie("name", "value", options);
+  }
+  catch (const std::invalid_argument &) { invalid_cookie = true; }
+  CHECK(invalid_cookie);
   invalid_cors.credentials = false;
   invalid_cors.origins = {"https://bad.example\r\nInjected: yes"};
   rejected_cors = false;

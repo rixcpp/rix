@@ -31,6 +31,8 @@ namespace rix
     [[nodiscard]] std::string_view query(std::string_view name) const noexcept;
     [[nodiscard]] std::string_view param(std::string_view name) const noexcept;
     [[nodiscard]] std::string_view header(std::string_view name) const noexcept;
+    // Returns the first syntactically valid matching cookie, without decoding.
+    [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
     [[nodiscard]] std::string_view body() const noexcept
     { return {reinterpret_cast<const char *>(value_.body.data()), value_.body.size()}; }
     [[nodiscard]] std::optional<Json> json_body() const;

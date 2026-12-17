@@ -44,6 +44,24 @@ int main(int argc, char **argv)
   app.get("/health", [] { return rix::json("status", "ok"); });
   app.get("/cors-vary", []() -> rix::Response
   { rix::Response response; return response.header("Vary", "Accept-Encoding").text("vary"); });
+  app.get("/cookies/read", [](const rix::Request &request)
+  {
+    if (auto value = request.cookie("session")) return rix::json("session", *value);
+    return rix::json("session", nullptr);
+  });
+  app.get("/cookies/set", []() -> rix::Response
+  {
+    rix::CookieOptions options;
+    options.path = "/app";
+    options.domain = "example.com";
+    options.secure = true;
+    options.same_site = rix::SameSite::None;
+    options.expires = "Wed, 21 Oct 2037 07:28:00 GMT";
+    rix::Response response;
+    response.cookie("session", "one", options).cookie("other", "two")
+            .delete_cookie("session", options).text("cookies");
+    return response;
+  });
   app.get("/head-test", [] { return "getbody"; });
   app.head("/head-test", [] { return "metadata"; });
   app.get("/large-head", [] { return std::string(100000, 'x'); });

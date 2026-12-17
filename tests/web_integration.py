@@ -155,6 +155,19 @@ try:
     check("POST", "/echo", 400, {"error": "invalid JSON"}, payload="{")
     check("GET", "/search?q=hello", 200, {"q": "hello", "header": "yes"},
           headers={"X-Test": "yes"})
+    check("GET", "/cookies/read", 200, {"session": "good"},
+          headers={"Cookie": "session=bad,comma; session=good; other=x"})
+    check("GET", "/cookies/read", 200, {"session": None},
+          headers={"Cookie": 'session="unterminated'})
+    cookies = check("GET", "/cookies/set", 200, "cookies")
+    set_cookies = cookies.msg.get_all("Set-Cookie")
+    assert set_cookies is not None and len(set_cookies) == 3, set_cookies
+    assert set_cookies[0].startswith("session=one; Path=/app; Domain=example.com")
+    assert "; Secure; SameSite=None" in set_cookies[0]
+    assert set_cookies[1].startswith("other=two; Path=/")
+    assert set_cookies[2].startswith("session=; Path=/app; Domain=example.com")
+    assert "; Max-Age=0" in set_cookies[2]
+    assert "; Expires=Thu, 01 Jan 1970 00:00:00 GMT" in set_cookies[2]
     check("GET", "/empty", 204, "")
     check("GET", "/unchanged", 304, "")
     check("GET", "/discard", 204, "")

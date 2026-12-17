@@ -28,6 +28,12 @@ int main()
     valid.string("name", 1, 32).require_valid();
     return rix::json("name", valid.value().at("name"));
   });
+  app.get("/cookie", [](const rix::Request &req) -> rix::Response
+  {
+    rix::Response response;
+    return response.cookie("visited", std::string(req.cookie("visited").value_or("yes")))
+                   .text("cookie set");
+  });
 
   auto result = app.run(8080);
   if (!result)

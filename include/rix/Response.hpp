@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rix/Json.hpp>
+#include <rix/Cookies.hpp>
 #include <vix/http/Http.hpp>
 #include <string>
 #include <string_view>
@@ -27,6 +28,8 @@ namespace rix
     Response &json(const Json &value);
     Response &file(std::string path,
                    std::string content_type = "application/octet-stream");
+    Response &cookie(std::string name, std::string value, CookieOptions options = {});
+    Response &delete_cookie(std::string name, CookieOptions options = {});
     // Called once only after the complete response has been sent successfully.
     // The callback must be short and must not throw; failures are isolated from
     // the already completed client exchange.

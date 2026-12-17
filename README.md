@@ -107,6 +107,20 @@ the route without that header. Exact-origin responses set `Vary: Origin`;
 preflights also vary on requested method and headers. Register CORS once at
 the intended scope; nested policies are not combined into a single policy.
 
+`Request::cookie(name)` returns an optional borrowed, raw cookie value. It
+uses the first syntactically valid matching pair across Cookie headers and
+ignores malformed pairs; it does not decode percent encoding or manage
+sessions. `Response::cookie(name, value, CookieOptions)` appends a separate
+`Set-Cookie` header for each call. Options cover Path, Domain, IMF-fixdate
+Expires, nonnegative Max-Age, HttpOnly, Secure and SameSite. Defaults are
+`Path=/`, `HttpOnly` and `SameSite=Lax`. `SameSite=None` requires Secure.
+`Response::delete_cookie(name, options)` emits an empty value with Max-Age 0
+and a past Expires date; pass the same path and domain used when setting it.
+Invalid names, values and attributes throw `std::invalid_argument` before
+headers are sent. Cookie values are raw ASCII cookie octets; encode other
+application data before setting them. These APIs do not provide a session
+store or signed cookies.
+
 For binary transfers, `stream_post` provides bounded request chunks through
 `Request::read_body` or `save_to(new_path)`. `save_to` uses Vix Files and removes
 an incomplete newly created file. `Response::file(path)` sends a file in bounded
