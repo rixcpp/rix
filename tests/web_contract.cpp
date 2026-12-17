@@ -32,6 +32,12 @@ int main(int argc, char **argv)
   });
   app.get("/", [] { return "Hello from Rix!"; });
   app.get("/health", [] { return rix::json("status", "ok"); });
+  app.get("/head-test", [] { return "getbody"; });
+  app.head("/head-test", [] { return "metadata"; });
+  app.get("/large-head", [] { return std::string(100000, 'x'); });
+  app.patch("/patch-test", [] { return "patched"; });
+  app.get("/explicit-options", [] { return "get"; });
+  app.options("/explicit-options", [] { return "explicit"; });
   app.get("/packages/{name}", [](const auto &req)
   { return rix::json("name", req.param("name")); });
   app.get("/packages/static", [] { return "static"; });

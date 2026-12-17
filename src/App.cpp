@@ -259,6 +259,9 @@ namespace rix
     if (path.empty() || path.front() != '/') return result;
     const auto actual = segments(path);
     std::size_t selected_specificity = 0;
+    const Route *head_fallback = nullptr;
+    std::vector<std::pair<std::string, std::string>> fallback_params;
+    std::size_t fallback_specificity = 0;
     for (const auto &route : routes_)
     {
       const auto expected = segments(route.pattern);
@@ -277,9 +280,29 @@ namespace rix
         else ++specificity;
       }
       if (!match) continue;
-      if (route.method != method) { result.method_mismatch = true; continue; }
+      if (std::find(result.allowed_methods.begin(), result.allowed_methods.end(),
+                    route.method) == result.allowed_methods.end())
+        result.allowed_methods.push_back(route.method);
+      if (route.method != method)
+      {
+        if (method == "HEAD" && route.method == "GET" &&
+            (!head_fallback || specificity > fallback_specificity))
+        { head_fallback = &route; fallback_params = std::move(params);
+          fallback_specificity = specificity; }
+        continue;
+      }
       if (!result.route || specificity > selected_specificity)
       { result.route = &route; result.params = std::move(params); selected_specificity = specificity; }
+    }
+    if (!result.route && head_fallback)
+    { result.route = head_fallback; result.params = std::move(fallback_params); }
+    if (!result.allowed_methods.empty())
+    {
+      const auto has = [&](std::string_view value)
+      { return std::find(result.allowed_methods.begin(), result.allowed_methods.end(),
+                         value) != result.allowed_methods.end(); };
+      if (has("GET") && !has("HEAD")) result.allowed_methods.emplace_back("HEAD");
+      if (!has("OPTIONS")) result.allowed_methods.emplace_back("OPTIONS");
     }
     return result;
   }
@@ -309,10 +332,19 @@ namespace rix
       }
       catch (...) { Response error; error.status(500).text("Internal Server Error"); return error; }
     }
+    if (!selected.allowed_methods.empty())
+    {
+      std::string allowed;
+      for (const auto method_name : {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+        if (std::find(selected.allowed_methods.begin(), selected.allowed_methods.end(),
+                      method_name) != selected.allowed_methods.end())
+        { if (!allowed.empty()) allowed += ", "; allowed += method_name; }
+      Response response;
+      if (request.method == "OPTIONS") return response.no_content().header("Allow", allowed);
+      return response.status(405).header("Allow", allowed).text("Method Not Allowed");
+    }
     Response error;
-    error.status(selected.method_mismatch ? 405 : 404)
-         .text(selected.method_mismatch ? "Method Not Allowed" : "Not Found");
-    return error;
+    return error.status(404).text("Not Found");
   }
 
   vix::Result<ServerStats> App::run(std::uint16_t port)

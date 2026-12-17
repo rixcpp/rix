@@ -65,6 +65,15 @@ destroyed, but the `App` must outlive every handle used for registration and
 must remain alive until `run` returns. Prefixes and route paths must be
 canonical absolute paths; a route path of `/` names its group's prefix.
 Conflicting effective route patterns are rejected at registration.
+`App` and groups also support `head` and `patch`. An explicit HEAD route takes
+precedence; otherwise HEAD uses the matching GET handler. Vix sends the
+representation's `Content-Length` without a body, including for file responses.
+An explicit OPTIONS route takes precedence; otherwise OPTIONS on a matched
+path returns 204 with `Allow`. A known path with an unsupported method returns
+405 with `Allow`; an unknown path returns 404. The `Allow` value lists
+registered methods, implicit HEAD for GET, and OPTIONS. Explicit OPTIONS
+handlers control their own response headers. HEAD fallback invokes the GET
+handler and middleware, so those callables must be safe to run for HEAD too.
 `Next` is a one-shot, non-copyable continuation; a middleware can return a
 response without calling it. `Request::set` and `context` hold request-scoped
 JSON values. Handlers and middleware must be safe for concurrent calls.

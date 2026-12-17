@@ -57,6 +57,12 @@ namespace rix
       template <class F, class... M> Group &post(std::string path, F &&handler, M &&...middleware)
       { return add("POST", std::move(path), App::adapt(std::forward<F>(handler)),
                    {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &head(std::string path, F &&handler, M &&...middleware)
+      { return add("HEAD", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &patch(std::string path, F &&handler, M &&...middleware)
+      { return add("PATCH", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
       template <class F, class... M> Group &put(std::string path, F &&handler, M &&...middleware)
       { return add("PUT", std::move(path), App::adapt(std::forward<F>(handler)),
                    {Middleware(std::forward<M>(middleware))...}); }
@@ -92,6 +98,12 @@ namespace rix
     template <class F, class... M> App &post(std::string path, F &&handler, M &&...middleware)
     { return add("POST", std::move(path), adapt(std::forward<F>(handler)),
                  {Middleware(std::forward<M>(middleware))...}); }
+    template <class F, class... M> App &head(std::string path, F &&handler, M &&...middleware)
+    { return add("HEAD", std::move(path), adapt(std::forward<F>(handler)),
+                 {Middleware(std::forward<M>(middleware))...}); }
+    template <class F, class... M> App &patch(std::string path, F &&handler, M &&...middleware)
+    { return add("PATCH", std::move(path), adapt(std::forward<F>(handler)),
+                 {Middleware(std::forward<M>(middleware))...}); }
     template <class F, class... M> App &put(std::string path, F &&handler, M &&...middleware)
     { return add("PUT", std::move(path), adapt(std::forward<F>(handler)),
                  {Middleware(std::forward<M>(middleware))...}); }
@@ -117,7 +129,7 @@ namespace rix
                    std::vector<Middleware> middleware; bool streaming{}; };
     struct Selection { const Route *route{};
                        std::vector<std::pair<std::string, std::string>> params;
-                       bool method_mismatch{}; };
+                       std::vector<std::string> allowed_methods; };
     App &add(std::string method, std::string path, WebHandler handler,
              std::vector<Middleware> middleware, bool streaming = false);
     Selection select(std::string_view method, std::string_view path) const;

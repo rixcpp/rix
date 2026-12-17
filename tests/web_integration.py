@@ -70,6 +70,18 @@ try:
     first_socket = connection.sock
     response = check("GET", "/health", 200, {"status": "ok"})
     assert response.getheader("Content-Type") == "application/json"
+    head = check("HEAD", "/health", 200, "")
+    assert int(head.getheader("Content-Length")) == len(b'{"status":"ok"}')
+    head = check("HEAD", "/head-test", 200, "")
+    assert head.getheader("Content-Length") == "8"
+    check("GET", "/head-test", 200, "getbody")
+    head = check("HEAD", "/large-head", 200, "")
+    assert head.getheader("Content-Length") == "100000"
+    check("PATCH", "/patch-test", 200, "patched")
+    options = check("OPTIONS", "/health", 204, "")
+    assert options.getheader("Allow") == "GET, HEAD, OPTIONS"
+    check("OPTIONS", "/explicit-options", 200, "explicit")
+    check("OPTIONS", "/not-a-route", 404, "Not Found")
     assert connection.sock is first_socket, "HTTP/1.1 connection was not reused"
     assert response.getheader("X-Outer") == "done"
     assert response.getheader("X-Inner") == "done"
@@ -101,7 +113,10 @@ try:
     check("GET", "/unchanged", 304, "")
     check("GET", "/discard", 204, "")
     check("GET", "/missing", 404, "Not Found")
-    check("POST", "/health", 405, "Method Not Allowed")
+    rejected = check("POST", "/health", 405, "Method Not Allowed")
+    assert rejected.getheader("Allow") == "GET, HEAD, OPTIONS"
+    rejected = check("GET", "/patch-test", 405, "Method Not Allowed")
+    assert rejected.getheader("Allow") == "PATCH, OPTIONS"
     check("GET", "/fail", 500, "Internal Server Error")
     check("GET", "/protected", 401, {"error": "unauthorized"})
     authorized = check("GET", "/protected", 200, {"trace": "inner"},
@@ -128,6 +143,8 @@ try:
           headers={"Authorization": "Bearer test",
                    "Content-Type": "application/octet-stream"}, payload=payload)
     assert artifact.exists() and artifact.stat().st_size == len(payload)
+    head_file = check("HEAD", "/artifact", 200, "")
+    assert int(head_file.getheader("Content-Length")) == len(payload)
     connection.request("GET", "/artifact")
     downloaded = connection.getresponse()
     contents = downloaded.read()
@@ -136,7 +153,7 @@ try:
     assert int(downloaded.getheader("Content-Length")) == len(payload)
     assert hashlib.sha256(contents).digest() == hashlib.sha256(payload).digest()
     checks += 1
-    check("GET", "/completed-transfers", 200, {"count": 1})
+    check("GET", "/completed-transfers", 200, {"count": 2})
     interrupted = socket.create_connection(("127.0.0.1", port), timeout=3)
     if ARGS.https:
         interrupted = context.wrap_socket(interrupted, server_hostname="localhost")
