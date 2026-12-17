@@ -114,11 +114,9 @@ namespace rix
           vix::files::OpenOptions::existing(vix::files::FileAccess::read));
       if (!opened)
       {
-        Response error;
-        error.status(opened.error().identity() == vix::files::errors::not_found ? 404 : 500)
-             .text(opened.error().identity() == vix::files::errors::not_found
-                 ? "Not Found" : "Internal Server Error");
-        response = std::move(error);
+        response = render_error(request, selected.params,
+            {opened.error().identity() == vix::files::errors::not_found
+                ? ErrorKind::NotFound : ErrorKind::Internal});
         planned_file = nullptr;
       }
       else

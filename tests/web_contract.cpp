@@ -88,6 +88,11 @@ int main(int argc, char **argv)
   app.get("/discard", [](const auto &, auto &res)
   { res.file("/unused/rix-file").no_content(); });
   app.get("/fail", []() -> std::string { throw std::runtime_error("handler failure"); });
+  app.get("/invalid-response", []() -> rix::Response
+  {
+    rix::Response response;
+    return response.header("X-Invalid", "bad\r\nInjected: yes").text("invalid");
+  });
   app.get("/protected", [](const rix::Request &req)
   { return rix::json("trace", *req.context("trace")); },
   [](rix::Request &req, rix::Next &next)
@@ -117,6 +122,13 @@ int main(int argc, char **argv)
     rix::Response response;
     response.json("name", valid.value().at("name"));
     return response;
+  });
+  app.post("/validate-throw", [](const rix::Request &req)
+  {
+    rix::Validation valid{req};
+    valid.string("name", 1, 8);
+    valid.require_valid();
+    return rix::json("name", valid.value().at("name"));
   });
   app.get("/validate/{name}", [](const rix::Request &req) -> rix::Response
   {
@@ -161,6 +173,26 @@ int main(int argc, char **argv)
       if (!stored) return response.status(500).json("error", "upload_failed");
       return response.created().json("bytes", stored.take());
     });
+  }
+  if (std::getenv("RIX_TEST_CUSTOM_ERRORS"))
+  {
+    app.on_error(rix::ErrorKind::NotFound,
+      [](const rix::Request &req, const rix::ErrorContext &)
+      {
+        if (req.path() == "/custom-handler-throws") throw std::runtime_error("error handler failed");
+        rix::Response response;
+        return response.status(404).json("error", "custom_not_found");
+      });
+    app.on_error(rix::ErrorKind::MethodNotAllowed,
+      [](const rix::Request &, const rix::ErrorContext &)
+      { rix::Response response; return response.status(405).text("Custom Method Not Allowed"); });
+    app.on_error(rix::ErrorKind::Validation,
+      [](const rix::Request &, const rix::ErrorContext &context)
+      { rix::Response response; return response.status(400).json("field", context.field); });
+    app.on_error(rix::ErrorKind::Internal,
+      [](const rix::Request &, const rix::ErrorContext &context)
+      { rix::Response response; return response.status(500).json("error", "custom_internal",
+                                                        "diagnostic_available", static_cast<bool>(context.exception)); });
   }
   try { app.get("/packages/{other}", [] { return "duplicate"; }); return 3; }
   catch (const std::invalid_argument &) {}

@@ -70,6 +70,17 @@ sources = ["examples/app_infrastructure.cpp"]
 [targets.uses]
 private = ["rix"]
 
+[[targets]]
+name = "web_unit"
+kind = "executable"
+sources = ["tests/web_unit.cpp"]
+[targets.uses]
+private = ["rix"]
+
 [[tests]]
 name = "server_contract"
 target = "server_contract"
+
+[[tests]]
+name = "web_unit"
+target = "web_unit"

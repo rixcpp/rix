@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PARSER = argparse.ArgumentParser()
 PARSER.add_argument("--development", action="store_true")
 PARSER.add_argument("--https", action="store_true")
+PARSER.add_argument("--custom-errors", action="store_true")
 ARGS = PARSER.parse_args()
 MODE = [] if ARGS.development else ["-r"]
 subprocess.run(["vix", "build", "web_contract", *MODE], cwd=ROOT, check=True,
@@ -36,6 +37,8 @@ if ARGS.https:
     extra = [str(cert), str(key)]
 artifact, partial = Path(WORK.name) / "artifact.bin", Path(WORK.name) / "partial.bin"
 env = dict(os.environ, RIX_TEST_ARTIFACT=str(artifact), RIX_TEST_PARTIAL=str(partial))
+if ARGS.custom_errors:
+    env["RIX_TEST_CUSTOM_ERRORS"] = "1"
 process = subprocess.Popen(["vix", "run", "web_contract", *MODE, "--", *extra], cwd=ROOT,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, text=True, env=env)
@@ -81,7 +84,8 @@ try:
     options = check("OPTIONS", "/health", 204, "")
     assert options.getheader("Allow") == "GET, HEAD, OPTIONS"
     check("OPTIONS", "/explicit-options", 200, "explicit")
-    check("OPTIONS", "/not-a-route", 404, "Not Found")
+    check("OPTIONS", "/not-a-route", 404,
+          {"error": "custom_not_found"} if ARGS.custom_errors else "Not Found")
     assert connection.sock is first_socket, "HTTP/1.1 connection was not reused"
     assert response.getheader("X-Outer") == "done"
     assert response.getheader("X-Inner") == "done"
@@ -112,12 +116,31 @@ try:
     check("GET", "/empty", 204, "")
     check("GET", "/unchanged", 304, "")
     check("GET", "/discard", 204, "")
-    check("GET", "/missing", 404, "Not Found")
-    rejected = check("POST", "/health", 405, "Method Not Allowed")
+    check("GET", "/missing", 404,
+          {"error": "custom_not_found"} if ARGS.custom_errors else "Not Found")
+    if ARGS.custom_errors:
+        check("GET", "/custom-handler-throws", 500, "Internal Server Error")
+    rejected = check("POST", "/health", 405,
+                     "Custom Method Not Allowed" if ARGS.custom_errors else "Method Not Allowed")
     assert rejected.getheader("Allow") == "GET, HEAD, OPTIONS"
-    rejected = check("GET", "/patch-test", 405, "Method Not Allowed")
+    rejected = check("GET", "/patch-test", 405,
+                     "Custom Method Not Allowed" if ARGS.custom_errors else "Method Not Allowed")
     assert rejected.getheader("Allow") == "PATCH, OPTIONS"
-    check("GET", "/fail", 500, "Internal Server Error")
+    check("GET", "/fail", 500,
+          {"error": "custom_internal", "diagnostic_available": True}
+          if ARGS.custom_errors else "Internal Server Error")
+    invalid = socket.create_connection(("127.0.0.1", port), timeout=3)
+    if ARGS.https:
+        invalid = context.wrap_socket(invalid, server_hostname="localhost")
+    invalid.settimeout(3)
+    invalid.sendall(b"GET /invalid-response HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Connection: close\r\n\r\n")
+    try:
+        assert invalid.recv(4096) == b"", "invalid response was transmitted"
+    except (ConnectionResetError, ssl.SSLError):
+        pass
+    invalid.close()
+    check("GET", "/health", 200, {"status": "ok"})
     check("GET", "/protected", 401, {"error": "unauthorized"})
     authorized = check("GET", "/protected", 200, {"trace": "inner"},
                        headers={"Authorization": "Bearer test"})
@@ -125,6 +148,11 @@ try:
     check("GET", "/once", 200, "1")
     check("POST", "/validate", 200, {"name": "example"},
           payload=json.dumps({"name": "example", "count": 2, "available": True}))
+    check("POST", "/validate-throw", 200, {"name": "ok"}, payload='{"name":"ok"}')
+    check("POST", "/validate-throw", 400,
+          {"field": "name"} if ARGS.custom_errors else
+          {"error": "validation_failed", "field": "name", "message": "field is required"},
+          payload='{}')
     for invalid in ("{", "{}", '{"name":7,"count":2,"available":true}',
                     '{"name":"x","count":101,"available":true}',
                     '{"name":"x","count":2,"available":"yes"}'):
@@ -135,7 +163,8 @@ try:
     check("GET", "/validate/example?tag=", 400)
     check("GET", "/health", 200, {"status": "ok"})
     check("POST", "/artifact", 401, {"error": "unauthorized"}, payload=b"denied")
-    check("GET", "/artifact-missing", 404, "Not Found")
+    check("GET", "/artifact-missing", 404,
+          {"error": "custom_not_found"} if ARGS.custom_errors else "Not Found")
     check("GET", "/completed-transfers", 200, {"count": 0})
     assert not artifact.exists()
     payload = bytes(range(256)) * 4096

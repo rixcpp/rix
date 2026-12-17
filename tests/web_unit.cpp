@@ -1,0 +1,58 @@
+#include <rix/rix.hpp>
+
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#define CHECK(test) do { if (!(test)) { std::fprintf(stderr, "failed: %s:%d: %s\n", __FILE__, __LINE__, #test); std::abort(); } } while (false)
+
+int main()
+{
+  rix::App app;
+  auto group = app.group("/api");
+  group.use([](rix::Request &, rix::Next &next) { return next(); });
+  group.get("/items/{name}", [](const rix::Request &request)
+  { return rix::json("name", request.param("name")); });
+  bool conflict = false;
+  try { app.get("/api/items/{other}", [] { return "duplicate"; }); }
+  catch (const std::invalid_argument &) { conflict = true; }
+  CHECK(conflict);
+
+  bool invalid_handler = false;
+  try { app.on_error(rix::ErrorKind::NotFound, {}); }
+  catch (const std::invalid_argument &) { invalid_handler = true; }
+  CHECK(invalid_handler);
+
+  vix::http::Request raw;
+  const std::string json = "{\"name\":\"ok\"}";
+  for (char ch : json) raw.body.push_back(static_cast<std::byte>(ch));
+  const std::vector<std::pair<std::string, std::string>> params{{"id", "item_1"}};
+  rix::Request request{raw, params};
+  rix::Validation valid{request};
+  valid.string("name", 1, 8).param("id").require_valid();
+  CHECK(valid.value().at("name") == "ok");
+
+  raw.body.clear();
+  rix::Validation invalid{request};
+  invalid.string("name");
+  bool caught = false;
+  try { invalid.require_valid(); }
+  catch (const rix::ValidationFailure &failure)
+  { caught = failure.field() == "body"; }
+  CHECK(caught);
+
+  rix::Response response;
+  response.created().json("ok", true);
+  CHECK(response.status_code() == 201);
+  auto wire = std::move(response).take();
+  CHECK(!wire.body.empty());
+
+  rix::Next next{[] { return rix::Response{}; }};
+  (void)next();
+  bool second_call = false;
+  try { (void)next(); }
+  catch (const std::logic_error &) { second_call = true; }
+  CHECK(second_call);
+}

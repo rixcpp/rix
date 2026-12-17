@@ -18,6 +18,12 @@ int main()
   auto packages = api.group("/packages");
   packages.get("/{name}", [](const rix::Request &req)
   { return rix::json("name", req.param("name")); });
+  app.post("/check", [](const rix::Request &req)
+  {
+    rix::Validation valid{req};
+    valid.string("name", 1, 32).require_valid();
+    return rix::json("name", valid.value().at("name"));
+  });
 
   auto result = app.run(8080);
   if (!result)

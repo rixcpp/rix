@@ -2,6 +2,7 @@
 
 #include <rix/Request.hpp>
 #include <rix/Response.hpp>
+#include <rix/Errors.hpp>
 #include <rix/Server.hpp>
 #include <vix/tls/TlsConfig.hpp>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <array>
 
 namespace rix
 {
@@ -91,6 +93,7 @@ namespace rix
     App(const App &) = delete;
     App &operator=(const App &) = delete;
     App &use(Middleware middleware);
+    App &on_error(ErrorKind kind, ErrorHandler handler);
     [[nodiscard]] Group group(std::string prefix);
     template <class F, class... M> App &get(std::string path, F &&handler, M &&...middleware)
     { return add("GET", std::move(path), adapt(std::forward<F>(handler)),
@@ -135,6 +138,9 @@ namespace rix
     Selection select(std::string_view method, std::string_view path) const;
     Response dispatch(const vix::http::Request &request,
                       StreamExchange *stream = nullptr) const;
+    Response render_error(const vix::http::Request &request,
+                          const std::vector<std::pair<std::string, std::string>> &params,
+                          const ErrorContext &context) const;
     vix::Result<void> handle_stream(const vix::http::StreamRequestHead &head,
                                    StreamExchange &exchange);
 
@@ -179,6 +185,7 @@ namespace rix
     ConcurrentServerConfig config_;
     std::vector<Route> routes_;
     std::vector<Middleware> middleware_;
+    std::array<ErrorHandler, 4> error_handlers_{};
     mutable std::mutex mutex_;
     std::function<vix::Result<void>(std::uint32_t)> stop_server_;
     std::function<vix::Result<vix::network::Endpoint>()> endpoint_server_;

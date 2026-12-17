@@ -17,6 +17,7 @@ namespace rix
     Response() = default;
     explicit Response(vix::http::Response value) : value_(std::move(value)) {}
     Response &status(unsigned code);
+    [[nodiscard]] unsigned status_code() const noexcept { return value_.status_code; }
     Response &created() { return status(201); }
     Response &no_content() { return status(204); }
     Response &not_modified() { return status(304); }

@@ -65,6 +65,25 @@ namespace rix
       return std::string(prefix) + std::string(path);
     }
 
+    Response default_error(const ErrorContext &context)
+    {
+      Response response;
+      switch (context.kind)
+      {
+      case ErrorKind::NotFound: return response.status(404).text("Not Found");
+      case ErrorKind::MethodNotAllowed:
+        return response.status(405).header("Allow", context.allowed_methods)
+                       .text("Method Not Allowed");
+      case ErrorKind::Validation:
+        return response.status(400).json("error", "validation_failed",
+                                         "field", context.field,
+                                         "message", context.message);
+      case ErrorKind::Internal:
+        return response.status(500).text("Internal Server Error");
+      }
+      return response.status(500).text("Internal Server Error");
+    }
+
     std::string_view reason(unsigned code)
     {
       switch (code)
@@ -194,6 +213,38 @@ namespace rix
     if (running_) throw std::logic_error("middleware cannot change while App is running");
     middleware_.push_back(std::move(middleware));
     return *this;
+  }
+
+  App &App::on_error(ErrorKind kind, ErrorHandler handler)
+  {
+    if (!handler) throw std::invalid_argument("error handler is empty");
+    const auto index = static_cast<std::size_t>(kind);
+    if (index >= error_handlers_.size()) throw std::invalid_argument("invalid error kind");
+    std::lock_guard lock(mutex_);
+    if (running_) throw std::logic_error("error handlers cannot change while App is running");
+    error_handlers_[index] = std::move(handler);
+    return *this;
+  }
+
+  Response App::render_error(
+      const vix::http::Request &request,
+      const std::vector<std::pair<std::string, std::string>> &params,
+      const ErrorContext &context) const
+  {
+    const auto index = static_cast<std::size_t>(context.kind);
+    if (index < error_handlers_.size() && error_handlers_[index])
+    {
+      try
+      {
+        Request web_request{request, params};
+        auto response = error_handlers_[index](web_request, context);
+        if (context.kind == ErrorKind::MethodNotAllowed && response.status_code() == 405)
+          response.header("Allow", context.allowed_methods);
+        return response;
+      }
+      catch (...) { return default_error({ErrorKind::Internal}); }
+    }
+    return default_error(context);
   }
 
   App::Group App::group(std::string prefix)
@@ -330,7 +381,12 @@ namespace rix
         };
         return invoke(invoke, 0);
       }
-      catch (...) { Response error; error.status(500).text("Internal Server Error"); return error; }
+      catch (const ValidationFailure &failure)
+      { return render_error(request, selected.params,
+                            {ErrorKind::Validation, {}, failure.field(), failure.message()}); }
+      catch (...)
+      { return render_error(request, selected.params,
+                            {ErrorKind::Internal, {}, {}, {}, std::current_exception()}); }
     }
     if (!selected.allowed_methods.empty())
     {
@@ -339,12 +395,11 @@ namespace rix
         if (std::find(selected.allowed_methods.begin(), selected.allowed_methods.end(),
                       method_name) != selected.allowed_methods.end())
         { if (!allowed.empty()) allowed += ", "; allowed += method_name; }
-      Response response;
-      if (request.method == "OPTIONS") return response.no_content().header("Allow", allowed);
-      return response.status(405).header("Allow", allowed).text("Method Not Allowed");
+      if (request.method == "OPTIONS")
+      { Response response; return response.no_content().header("Allow", allowed); }
+      return render_error(request, {}, {ErrorKind::MethodNotAllowed, allowed});
     }
-    Response error;
-    return error.status(404).text("Not Found");
+    return render_error(request, {}, {ErrorKind::NotFound});
   }
 
   vix::Result<ServerStats> App::run(std::uint16_t port)

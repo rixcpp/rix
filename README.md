@@ -81,6 +81,18 @@ JSON values. Handlers and middleware must be safe for concurrent calls.
 `Validation` checks JSON objects, required fields, strings, integers,
 booleans, and token-shaped route or query values. Its `error()` returns a
 structured 400 JSON response. A malformed JSON body never passes validation.
+Inside an `App` handler, `require_valid()` instead throws a typed
+`ValidationFailure` that `App` renders as the same 400 response. Register
+`app.on_error(rix::ErrorKind::Validation, handler)` to customize that response;
+the same API supports `NotFound`, `MethodNotAllowed`, and `Internal`. An error
+handler receives a borrowed `Request` and `ErrorContext` with the kind,
+validation field/message, allowed methods, or an exception pointer for internal
+diagnostics. Default 500 responses contain no exception details. If a custom
+error handler throws, Rix sends a generic 500 response. Registered 405 error
+handlers still receive a correct `Allow` header when returning status 405.
+Existing `Validation::error()` callers retain their direct response behavior.
+Errors detected after response transmission begins, and network failures,
+retire the exchange; Rix does not send a second response on that connection.
 
 For binary transfers, `stream_post` provides bounded request chunks through
 `Request::read_body` or `save_to(new_path)`. `save_to` uses Vix Files and removes
