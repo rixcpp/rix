@@ -38,6 +38,8 @@ namespace rix
     [[nodiscard]] bool finished() const noexcept { return finished_; }
     [[nodiscard]] bool request_complete() const noexcept { return request_complete_; }
     [[nodiscard]] std::size_t chunk_limit() const noexcept { return max_chunk_bytes_; }
+    [[nodiscard]] bool cancelled() const noexcept
+    { return cancellation_.is_cancel_requested() || deadline_.reached(); }
 
   private:
     friend class App;

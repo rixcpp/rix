@@ -7,7 +7,7 @@ cxx-standard = "c++20"
 [[targets]]
 name = "rix"
 kind = "static"
-sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp", "src/ConcurrentHttpServer.cpp", "src/StreamExchange.cpp", "src/App.cpp", "src/AppHttps.cpp", "src/AppTransfer.cpp", "src/Cors.cpp", "src/Cookies.cpp", "src/Validation.cpp", "src/Multipart.cpp", "src/HttpsServer.cpp", "src/ConcurrentHttpsServer.cpp"]
+sources = ["src/ServerConfig.cpp", "src/HttpServer.cpp", "src/ConcurrentHttpServer.cpp", "src/StreamExchange.cpp", "src/App.cpp", "src/AppHttps.cpp", "src/AppTransfer.cpp", "src/Cors.cpp", "src/Cookies.cpp", "src/Validation.cpp", "src/Multipart.cpp", "src/Sse.cpp", "src/HttpsServer.cpp", "src/ConcurrentHttpsServer.cpp"]
 [targets.includes]
 public = ["include"]
 [targets.sdk]

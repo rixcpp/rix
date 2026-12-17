@@ -85,6 +85,10 @@ int main()
   try { rules.add(bad_rule); }
   catch (const std::invalid_argument &) { rejected_rule = true; }
   CHECK(rejected_rule);
+  bool rejected_sse = false;
+  try { rix::Response bad; bad.sse({}); }
+  catch (const std::invalid_argument &) { rejected_sse = true; }
+  CHECK(rejected_sse);
   raw.target = "/items?empty=&count=0";
   CHECK(request.query_value("empty").has_value());
   CHECK(request.query_value("empty")->empty());

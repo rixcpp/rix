@@ -278,6 +278,54 @@ try:
     assert hashlib.sha256(contents).digest() == hashlib.sha256(payload).digest()
     checks += 1
     check("GET", "/completed-transfers", 200, {"count": 2})
+    events = check("GET", "/sse", 200)
+    assert events.getheader("Content-Type") == "text/event-stream; charset=utf-8"
+    assert events.getheader("Cache-Control") == "no-cache"
+    # check() has consumed the body; repeat to inspect exact framing content.
+    connection.request("GET", "/sse")
+    events = connection.getresponse()
+    assert events.status == 200
+    assert events.read() == (b": ready\n\nid: 7\nevent: update\nretry: 1500\n"
+                             b"data: first\ndata: second\n\nid: 8\ndata: next\n\n")
+    checks += 1
+    event_head = check("HEAD", "/sse", 200, "")
+    assert event_head.getheader("Content-Type") == "text/event-stream; charset=utf-8"
+    if ARGS.https:
+        disconnect = http.client.HTTPSConnection("localhost", port, timeout=4,
+                                                  context=context)
+    else:
+        disconnect = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    disconnect.request("GET", "/sse-disconnect")
+    stream = disconnect.getresponse()
+    assert stream.status == 200 and stream.readline().startswith(b"id: 0")
+    disconnect.close()
+    checks += 1
+    if ARGS.https:
+        limited = http.client.HTTPSConnection("localhost", port, timeout=4,
+                                              context=context)
+    else:
+        limited = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    limited.request("GET", "/sse-limit")
+    limited_reply = limited.getresponse()
+    assert limited_reply.status == 200
+    try:
+        limited_reply.read()
+        assert False, "SSE stream exceeded its event limit without failing"
+    except http.client.IncompleteRead as incomplete:
+        assert incomplete.partial == b"data: first\n\n"
+    limited.close()
+    checks += 1
+    slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    slow.settimeout(4)
+    slow.connect(("127.0.0.1", port))
+    if ARGS.https:
+        slow = context.wrap_socket(slow, server_hostname="localhost")
+    slow.sendall(b"GET /sse-slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    time.sleep(0.15)
+    slow.close()
+    check("GET", "/health", 200, {"status": "ok"})
+    checks += 1
     def multipart(parts, boundary="RixBoundary7"):
         result = bytearray()
         for name, value, filename in parts:
@@ -350,11 +398,19 @@ try:
         time.sleep(0.05)
     assert set(Path(WORK.name).glob("rix-upload-*")) == created
     checks += 1
+    shutdown_stream = socket.create_connection(("127.0.0.1", port), timeout=4)
+    if ARGS.https:
+        shutdown_stream = context.wrap_socket(shutdown_stream, server_hostname="localhost")
+    shutdown_stream.sendall(b"GET /sse-shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    initial = shutdown_stream.recv(4096)
+    assert b"HTTP/1.1 200" in initial and b"text/event-stream" in initial
+    checks += 1
     connection.close()
     process.stdin.write("\n")
     process.stdin.flush()
     process.stdin.close()
     assert process.wait(timeout=10) == 0, process.stderr.read()
+    shutdown_stream.close()
     print(f"Rix application integration passed: {checks} exchanges")
 finally:
     if process.poll() is None:

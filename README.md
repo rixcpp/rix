@@ -164,6 +164,24 @@ field character sets or provide a persistent storage service. The
 [application example](examples/app_infrastructure.cpp) enables `/forms` when
 `RIX_EXAMPLE_UPLOAD_DIR` names a trusted directory.
 
+`Response::sse(producer, SseOptions)` sends a chunked
+`text/event-stream; charset=utf-8` response with `Cache-Control: no-cache`.
+The producer receives a borrowed `SseWriter` during the request. `send`
+formats `SseEvent` data lines, event names, IDs and retry hints; `comment`
+sends a comment. Each call waits for the Vix body write to complete, so events
+are transmitted incrementally without a separate queue or flush call.
+Invalid UTF-8, CR/LF in metadata, or a configured byte/event limit returns a
+Vix error. A failure after headers have started closes the exchange without
+another HTTP response. `cancelled()` observes server cancellation and the
+exchange deadline; producers that wait between events must check it. The
+server's `operation_timeout_ms`, `max_stream_response_bytes`, connection and
+handler limits still apply. SSE occupies one handler worker for the entire
+producer call. Slow clients can occupy that worker until the exchange deadline;
+this API is suitable for bounded streams, not indefinite high-fan-out feeds.
+HEAD returns SSE headers without invoking the producer and has zero transmitted
+body bytes. The [application example](examples/app_infrastructure.cpp) exposes
+a short `/events` stream on HTTP and HTTPS.
+
 **Implemented:** a C++20 native Vix library with both the original sequential
 `HttpServer`/`HttpsServer` and bounded multi-connection
 `HttpConcurrentServer`/`HttpsConcurrentServer`. By default each connection

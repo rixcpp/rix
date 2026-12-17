@@ -66,6 +66,74 @@ int main(int argc, char **argv)
   app.get("/head-test", [] { return "getbody"; });
   app.head("/head-test", [] { return "metadata"; });
   app.get("/large-head", [] { return std::string(100000, 'x'); });
+  app.get("/sse", []() -> rix::Response
+  {
+    rix::Response response;
+    return response.sse([](rix::SseWriter &writer) -> vix::Result<void>
+    {
+      auto comment = writer.comment("ready");
+      if (!comment) return comment.error();
+      auto first = writer.send({"first\nsecond", "update", "7", 1500});
+      if (!first) return first.error();
+      return writer.send({"next", {}, "8"});
+    });
+  });
+  app.get("/sse-disconnect", []() -> rix::Response
+  {
+    rix::Response response;
+    return response.sse([](rix::SseWriter &writer) -> vix::Result<void>
+    {
+      for (int i = 0; i < 40; ++i)
+      {
+        if (writer.cancelled())
+          return vix::Error{rix::operation_cancelled, "SSE cancelled"};
+        auto sent = writer.send({std::string(1024, 'x'), {}, std::to_string(i)});
+        if (!sent) return sent.error();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      return vix::Result<void>::success();
+    });
+  });
+  app.get("/sse-limit", []() -> rix::Response
+  {
+    rix::SseOptions options;
+    options.max_events = 1;
+    rix::Response response;
+    return response.sse([](rix::SseWriter &writer) -> vix::Result<void>
+    {
+      auto first = writer.send({"first"});
+      if (!first) return first.error();
+      return writer.send({"second"});
+    }, options);
+  });
+  app.get("/sse-shutdown", []() -> rix::Response
+  {
+    rix::Response response;
+    return response.sse([](rix::SseWriter &writer) -> vix::Result<void>
+    {
+      auto started = writer.comment("started");
+      if (!started) return started.error();
+      while (!writer.cancelled())
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      return vix::Error{rix::operation_cancelled, "SSE cancelled"};
+    });
+  });
+  app.get("/sse-slow", []() -> rix::Response
+  {
+    rix::SseOptions options;
+    options.max_total_bytes = 4 * 1024 * 1024;
+    options.max_events = 400;
+    rix::Response response;
+    return response.sse([](rix::SseWriter &writer) -> vix::Result<void>
+    {
+      for (int i = 0; i < 400; ++i)
+      {
+        auto sent = writer.send({std::string(8192, 'x')});
+        if (!sent) return sent.error();
+      }
+      return vix::Result<void>::success();
+    }, options);
+  });
   app.patch("/patch-test", [] { return "patched"; });
   app.get("/explicit-options", [] { return "get"; });
   app.options("/explicit-options", [] { return "explicit"; });

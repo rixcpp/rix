@@ -39,6 +39,16 @@ int main(int argc, char **argv)
   });
   app.get("/artifact", [path]() -> rix::Response
   { rix::Response response; return response.file(path); });
+  app.get("/events", []() -> rix::Response
+  {
+    rix::Response response;
+    return response.sse([](rix::SseWriter &writer) -> vix::Result<void>
+    {
+      auto first = writer.send({"ready", "status", "1", 1000});
+      if (!first) return first.error();
+      return writer.send({"complete", "status", "2"});
+    });
+  });
   if (const char *directory = std::getenv("RIX_EXAMPLE_UPLOAD_DIR"))
   {
     rix::MultipartOptions options;

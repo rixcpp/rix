@@ -132,6 +132,7 @@ namespace rix
         if (!reset) return reset.error();
       }
     }
+    auto sse = std::move(response).take_sse();
     auto completion = std::move(response).take_completion();
     auto wire = std::move(response).take();
     if (request.method == "HEAD")
@@ -140,6 +141,18 @@ namespace rix
       wire.body.clear();
       auto begun = exchange.begin_response(wire, representation_length);
       if (!begun) return begun.error();
+      auto finished = exchange.finish_response();
+      if (finished && completion)
+        try { completion(); } catch (...) {}
+      return finished;
+    }
+    if (sse)
+    {
+      auto begun = exchange.begin_response(wire, std::nullopt);
+      if (!begun) return begun.error();
+      SseWriter writer{exchange, sse->options, config_.max_stream_response_bytes};
+      auto produced = sse->producer(writer);
+      if (!produced) return produced.error();
       auto finished = exchange.finish_response();
       if (finished && completion)
         try { completion(); } catch (...) {}

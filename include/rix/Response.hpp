@@ -2,6 +2,7 @@
 
 #include <rix/Json.hpp>
 #include <rix/Cookies.hpp>
+#include <rix/Sse.hpp>
 #include <vix/http/Http.hpp>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@ namespace rix
     Response &json(const Json &value);
     Response &file(std::string path,
                    std::string content_type = "application/octet-stream");
+    Response &sse(SseProducer producer, SseOptions options = {});
     Response &cookie(std::string name, std::string value, CookieOptions options = {});
     Response &delete_cookie(std::string name, CookieOptions options = {});
     // Called once only after the complete response has been sent successfully.
@@ -42,12 +44,14 @@ namespace rix
     [[nodiscard]] vix::http::Response take() && { return std::move(value_); }
     [[nodiscard]] const FileBody *file_body() const noexcept
     { return file_ ? &*file_ : nullptr; }
+    [[nodiscard]] std::optional<SseBody> take_sse() && { return std::move(sse_); }
     [[nodiscard]] std::function<void()> take_completion() &&
     { return std::move(completion_); }
 
   private:
     vix::http::Response value_{};
     std::optional<FileBody> file_{};
+    std::optional<SseBody> sse_{};
     std::function<void()> completion_{};
   };
 }

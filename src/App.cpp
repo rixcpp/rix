@@ -165,6 +165,7 @@ namespace rix
     {
       value_.body.clear();
       file_.reset();
+      sse_.reset();
     }
     return *this;
   }
@@ -191,6 +192,7 @@ namespace rix
       throw std::logic_error("response status cannot have a body");
     header("Content-Type", "text/plain; charset=utf-8");
     file_.reset();
+    sse_.reset();
     value_.body.resize(value.size());
     if (!value.empty()) std::memcpy(value_.body.data(), value.data(), value.size());
     return *this;
@@ -203,6 +205,7 @@ namespace rix
     const auto encoded = value.dump();
     header("Content-Type", "application/json");
     file_.reset();
+    sse_.reset();
     value_.body.resize(encoded.size());
     if (!encoded.empty()) std::memcpy(value_.body.data(), encoded.data(), encoded.size());
     return *this;
@@ -216,6 +219,7 @@ namespace rix
     header("Content-Type", content_type);
     value_.body.clear();
     file_ = FileBody{std::move(path), std::move(content_type)};
+    sse_.reset();
     return *this;
   }
 
