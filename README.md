@@ -266,10 +266,14 @@ curl --cacert server.pem --resolve localhost:8443:127.0.0.1 \
 The certificate must identify `localhost` for this request. The examples
 are for interoperability testing and are not persistent services.
 
-Run the bounded integration workflows with `python3 tests/integration.py` and
-`python3 tests/concurrent_integration.py`. The latter accepts `--development`
-to exercise Vix's automatic development sanitizers. Both create temporary
-local certificates and write detailed observations. The complete framework is
+Run the bounded integration workflows with `python3 tests/integration.py`,
+`python3 tests/concurrent_integration.py`, and
+`python3 tests/web_integration.py`. Use `--https` with the application
+workflow to check the same public APIs over TLS; `--custom-errors`,
+`--cors global`, and `--cors group` select additional application cases.
+The concurrent and application workflows accept `--development` to exercise
+Vix's automatic development sanitizers. The workflows use local connections
+and temporary certificates. The complete framework is
 exported as package target `rix`; `http` and `https` remain compatibility
 aliases for that same target in `vix.package.toml`.
 `python3 tests/resource_experiment.py` records repeated Release resource and
