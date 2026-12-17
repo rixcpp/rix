@@ -11,6 +11,11 @@ int main()
   { return rix::json("name", req.param("name")); });
   app.post("/packages", [](const auto &, auto &res)
   { res.created().json("message", "Package published"); });
+  auto api = app.group("/api");
+  api.use([](rix::Request &, rix::Next &next) { return next(); });
+  auto packages = api.group("/packages");
+  packages.get("/{name}", [](const rix::Request &req)
+  { return rix::json("name", req.param("name")); });
 
   auto result = app.run(8080);
   if (!result)

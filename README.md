@@ -55,6 +55,16 @@ options. The HTTP-only executable retains no OpenSSL runtime dependency.
 
 Application middleware runs in registration order before the handler and
 unwinds afterward. Pass route-specific middleware after a route handler.
+`app.group("/api")` creates a route-registration handle; `group.group("/v1")`
+adds a nested prefix. Groups offer the same route methods as `App` and `use`
+for group middleware. Execution order is global, parent group, child group,
+route middleware, then handler, with middleware unwinding in reverse order.
+Each nested group snapshots its parent's middleware when created; each route
+copies its group's middleware when registered. Group handles may then be
+destroyed, but the `App` must outlive every handle used for registration and
+must remain alive until `run` returns. Prefixes and route paths must be
+canonical absolute paths; a route path of `/` names its group's prefix.
+Conflicting effective route patterns are rejected at registration.
 `Next` is a one-shot, non-copyable continuation; a middleware can return a
 response without calling it. `Request::set` and `context` hold request-scoped
 JSON values. Handlers and middleware must be safe for concurrent calls.

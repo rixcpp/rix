@@ -35,6 +35,38 @@ int main(int argc, char **argv)
   app.get("/packages/{name}", [](const auto &req)
   { return rix::json("name", req.param("name")); });
   app.get("/packages/static", [] { return "static"; });
+  auto api = app.group("/api");
+  api.use([](rix::Request &req, rix::Next &next)
+  {
+    req.set("order", "parent");
+    auto response = next();
+    response.header("X-Group-Parent", "done");
+    return response;
+  });
+  api.get("/ping", [] { return "pong"; });
+  {
+    auto projects = api.group("/projects/{project}");
+    projects.use([](rix::Request &req, rix::Next &next)
+    {
+      req.set("order", req.context("order")->get<std::string>() + ",child");
+      auto response = next();
+      response.header("X-Group-Child", "done");
+      return response;
+    });
+    projects.get("/item", [](const rix::Request &req)
+    { return rix::json("project", req.param("project"),
+                       "order", *req.context("order")); },
+    [](rix::Request &req, rix::Next &next)
+    {
+      req.set("order", req.context("order")->get<std::string>() + ",route");
+      return next();
+    });
+  }
+  app.get("/api/projects/static/item", [] { return "static project"; });
+  try { app.get("/api/projects/{other}/item", [] { return "duplicate"; }); return 6; }
+  catch (const std::invalid_argument &) {}
+  try { (void)api.group("/bad/"); return 7; }
+  catch (const std::invalid_argument &) {}
   app.post("/packages", [](const auto &, auto &res)
   { res.created().json("message", "Package published"); });
   app.post("/echo", [](const auto &req, auto &res)

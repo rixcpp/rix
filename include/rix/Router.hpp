@@ -38,11 +38,54 @@ namespace rix
 
   class App final
   {
+    using WebHandler = std::function<Response(Request &)>;
   public:
+    // A group is a registration handle. App must outlive it; registered routes
+    // copy its prefix and middleware and do not depend on the handle's lifetime.
+    class Group final
+    {
+    public:
+      Group(const Group &) = default;
+      Group &operator=(const Group &) = default;
+      Group(Group &&) noexcept = default;
+      Group &operator=(Group &&) noexcept = default;
+      Group &use(Middleware middleware);
+      [[nodiscard]] Group group(std::string prefix) const;
+      template <class F, class... M> Group &get(std::string path, F &&handler, M &&...middleware)
+      { return add("GET", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &post(std::string path, F &&handler, M &&...middleware)
+      { return add("POST", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &put(std::string path, F &&handler, M &&...middleware)
+      { return add("PUT", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &del(std::string path, F &&handler, M &&...middleware)
+      { return add("DELETE", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &options(std::string path, F &&handler, M &&...middleware)
+      { return add("OPTIONS", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}); }
+      template <class F, class... M> Group &stream_post(std::string path, F &&handler, M &&...middleware)
+      { return add("POST", std::move(path), App::adapt(std::forward<F>(handler)),
+                   {Middleware(std::forward<M>(middleware))...}, true); }
+
+    private:
+      friend class App;
+      Group(App &app, std::string prefix, std::vector<Middleware> middleware)
+          : app_(&app), prefix_(std::move(prefix)), middleware_(std::move(middleware)) {}
+      Group &add(std::string method, std::string path, WebHandler handler,
+                 std::vector<Middleware> middleware, bool streaming = false);
+      App *app_;
+      std::string prefix_;
+      std::vector<Middleware> middleware_;
+    };
+
     explicit App(ConcurrentServerConfig config = {}) : config_(std::move(config)) {}
     App(const App &) = delete;
     App &operator=(const App &) = delete;
     App &use(Middleware middleware);
+    [[nodiscard]] Group group(std::string prefix);
     template <class F, class... M> App &get(std::string path, F &&handler, M &&...middleware)
     { return add("GET", std::move(path), adapt(std::forward<F>(handler)),
                  {Middleware(std::forward<M>(middleware))...}); }
@@ -70,7 +113,6 @@ namespace rix
     [[nodiscard]] vix::Result<vix::network::Endpoint> local_endpoint() const;
 
   private:
-    using WebHandler = std::function<Response(Request &)>;
     struct Route { std::string method, pattern; WebHandler handler;
                    std::vector<Middleware> middleware; bool streaming{}; };
     struct Selection { const Route *route{};

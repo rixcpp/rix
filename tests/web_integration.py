@@ -83,6 +83,12 @@ try:
             assert connection.sock is first_socket
         assert time.monotonic() - started < 1.0, "persistent buffered replies stalled"
     check("GET", "/packages/static", 200, "static")
+    check("GET", "/api/ping", 200, "pong")
+    grouped = check("GET", "/api/projects/demo/item", 200,
+                    {"project": "demo", "order": "parent,child,route"})
+    assert grouped.getheader("X-Group-Parent") == "done"
+    assert grouped.getheader("X-Group-Child") == "done"
+    check("GET", "/api/projects/static/item", 200, "static project")
     check("GET", "/packages/example", 200, {"name": "example"})
     check("POST", "/packages", 201, {"message": "Package published"})
     check("POST", "/echo", 200, {"nested": {"count": 2}, "available": True},

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstring>
 #include <limits>
+#include <iterator>
 
 namespace rix
 {
@@ -35,6 +36,34 @@ namespace rix
 
     bool parameter(std::string_view value)
     { return value.size() >= 3 && value.front() == '{' && value.back() == '}'; }
+
+    void validate_route_path(std::string_view path)
+    {
+      if (path.empty() || path.front() != '/' || path.find('?') != path.npos ||
+          path.find('#') != path.npos || (path.size() > 1 && path.back() == '/'))
+        throw std::invalid_argument("route must be a canonical absolute path");
+      for (const auto part : segments(path))
+      {
+        if (part.empty()) throw std::invalid_argument("empty route segment");
+        if (part.find('{') == part.npos && part.find('}') == part.npos) continue;
+        if (!parameter(part)) throw std::invalid_argument("invalid route parameter");
+        const auto name = part.substr(1, part.size() - 2);
+        if (name.empty() || !(std::isalpha(static_cast<unsigned char>(name.front())) ||
+                              name.front() == '_'))
+          throw std::invalid_argument("invalid route parameter name");
+        for (const char ch : name)
+          if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'))
+            throw std::invalid_argument("invalid route parameter name");
+      }
+    }
+
+    std::string join_path(std::string_view prefix, std::string_view path)
+    {
+      validate_route_path(path);
+      if (prefix == "/") return std::string(path);
+      if (path == "/") return std::string(prefix);
+      return std::string(prefix) + std::string(path);
+    }
 
     std::string_view reason(unsigned code)
     {
@@ -167,31 +196,44 @@ namespace rix
     return *this;
   }
 
+  App::Group App::group(std::string prefix)
+  {
+    validate_route_path(prefix);
+    return Group{*this, std::move(prefix), {}};
+  }
+
+  App::Group &App::Group::use(Middleware middleware)
+  {
+    if (!middleware) throw std::invalid_argument("middleware is empty");
+    middleware_.push_back(std::move(middleware));
+    return *this;
+  }
+
+  App::Group App::Group::group(std::string prefix) const
+  {
+    return Group{*app_, join_path(prefix_, prefix), middleware_};
+  }
+
+  App::Group &App::Group::add(std::string method, std::string path,
+                              WebHandler handler, std::vector<Middleware> middleware,
+                              bool streaming)
+  {
+    std::vector<Middleware> combined = middleware_;
+    combined.insert(combined.end(), std::make_move_iterator(middleware.begin()),
+                    std::make_move_iterator(middleware.end()));
+    app_->add(std::move(method), join_path(prefix_, path), std::move(handler),
+              std::move(combined), streaming);
+    return *this;
+  }
+
   App &App::add(std::string method, std::string path, WebHandler handler,
                 std::vector<Middleware> middleware, bool streaming)
   {
     if (!handler) throw std::invalid_argument("route handler is empty");
     for (const auto &item : middleware)
       if (!item) throw std::invalid_argument("route middleware is empty");
-    if (path.empty() || path.front() != '/' || path.find('?') != path.npos ||
-        path.find('#') != path.npos || (path.size() > 1 && path.back() == '/'))
-      throw std::invalid_argument("route must be a canonical absolute path");
+    validate_route_path(path);
     const auto parts = segments(path);
-    for (const auto part : parts)
-    {
-      if (part.empty()) throw std::invalid_argument("empty route segment");
-      if (part.find('{') != part.npos || part.find('}') != part.npos)
-      {
-        if (!parameter(part)) throw std::invalid_argument("invalid route parameter");
-        const auto name = part.substr(1, part.size() - 2);
-        if (name.empty() || !(std::isalpha(static_cast<unsigned char>(name.front())) ||
-                              name.front() == '_'))
-          throw std::invalid_argument("invalid route parameter name");
-        for (const char ch : name)
-          if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'))
-            throw std::invalid_argument("invalid route parameter name");
-      }
-    }
     std::lock_guard lock(mutex_);
     if (running_) throw std::logic_error("routes cannot change while App is running");
     for (const auto &route : routes_)
