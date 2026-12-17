@@ -132,6 +132,8 @@ namespace rix
                    std::vector<Middleware> middleware; bool streaming{}; };
     struct Selection { const Route *route{};
                        std::vector<std::pair<std::string, std::string>> params;
+                       const Route *path_route{};
+                       std::vector<std::pair<std::string, std::string>> path_params;
                        std::vector<std::string> allowed_methods; };
     App &add(std::string method, std::string path, WebHandler handler,
              std::vector<Middleware> middleware, bool streaming = false);

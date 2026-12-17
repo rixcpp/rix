@@ -4,6 +4,7 @@
 #include <rix/Request.hpp>
 #include <rix/Response.hpp>
 #include <rix/Errors.hpp>
+#include <rix/Cors.hpp>
 #include <rix/Router.hpp>
 #include <rix/Server.hpp>
 #include <rix/HttpsServer.hpp>

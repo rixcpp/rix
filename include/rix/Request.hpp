@@ -19,9 +19,13 @@ namespace rix
   public:
     Request(const vix::http::Request &value,
             const std::vector<std::pair<std::string, std::string>> &params,
-            StreamExchange *stream = nullptr)
-        : value_(value), params_(params), stream_(stream) {}
+            StreamExchange *stream = nullptr,
+            std::string_view allowed_methods = {})
+        : value_(value), params_(params), stream_(stream),
+          allowed_methods_(allowed_methods) {}
     [[nodiscard]] std::string_view method() const noexcept { return value_.method; }
+    // Methods available for the matched path during App dispatch.
+    [[nodiscard]] std::string_view allowed_methods() const noexcept { return allowed_methods_; }
     [[nodiscard]] std::string_view target() const noexcept { return value_.target; }
     [[nodiscard]] std::string_view path() const noexcept;
     [[nodiscard]] std::string_view query(std::string_view name) const noexcept;
@@ -52,5 +56,6 @@ namespace rix
     const std::vector<std::pair<std::string, std::string>> &params_;
     std::unordered_map<std::string, Json> context_;
     StreamExchange *stream_{};
+    std::string_view allowed_methods_{};
   };
 }

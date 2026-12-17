@@ -16,6 +16,16 @@ int main(int argc, char **argv)
   rix::ConcurrentServerConfig config;
   config.keep_alive = true;
   rix::App app{config};
+  rix::CorsPolicy cors_policy;
+  cors_policy.origins = {"https://allowed.example"};
+  cors_policy.methods = {"GET", "POST", "PATCH"};
+  cors_policy.headers = {"X-Token", "Content-Type"};
+  cors_policy.exposed_headers = {"X-Visible"};
+  cors_policy.credentials = true;
+  cors_policy.max_age_seconds = 600;
+  const std::string_view cors_mode = std::getenv("RIX_TEST_CORS")
+      ? std::getenv("RIX_TEST_CORS") : "";
+  if (cors_mode == "global") app.use(rix::cors(cors_policy));
   app.use([](rix::Request &req, rix::Next &next)
   {
     req.set("trace", "outer");
@@ -32,6 +42,8 @@ int main(int argc, char **argv)
   });
   app.get("/", [] { return "Hello from Rix!"; });
   app.get("/health", [] { return rix::json("status", "ok"); });
+  app.get("/cors-vary", []() -> rix::Response
+  { rix::Response response; return response.header("Vary", "Accept-Encoding").text("vary"); });
   app.get("/head-test", [] { return "getbody"; });
   app.head("/head-test", [] { return "metadata"; });
   app.get("/large-head", [] { return std::string(100000, 'x'); });
@@ -42,6 +54,7 @@ int main(int argc, char **argv)
   { return rix::json("name", req.param("name")); });
   app.get("/packages/static", [] { return "static"; });
   auto api = app.group("/api");
+  if (cors_mode == "group") api.use(rix::cors(cors_policy));
   api.use([](rix::Request &req, rix::Next &next)
   {
     req.set("order", "parent");

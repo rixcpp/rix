@@ -21,6 +21,7 @@ PARSER = argparse.ArgumentParser()
 PARSER.add_argument("--development", action="store_true")
 PARSER.add_argument("--https", action="store_true")
 PARSER.add_argument("--custom-errors", action="store_true")
+PARSER.add_argument("--cors", choices=("global", "group"))
 ARGS = PARSER.parse_args()
 MODE = [] if ARGS.development else ["-r"]
 subprocess.run(["vix", "build", "web_contract", *MODE], cwd=ROOT, check=True,
@@ -39,6 +40,8 @@ artifact, partial = Path(WORK.name) / "artifact.bin", Path(WORK.name) / "partial
 env = dict(os.environ, RIX_TEST_ARTIFACT=str(artifact), RIX_TEST_PARTIAL=str(partial))
 if ARGS.custom_errors:
     env["RIX_TEST_CUSTOM_ERRORS"] = "1"
+if ARGS.cors:
+    env["RIX_TEST_CORS"] = ARGS.cors
 process = subprocess.Popen(["vix", "run", "web_contract", *MODE, "--", *extra], cwd=ROOT,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, text=True, env=env)
@@ -84,6 +87,45 @@ try:
     options = check("OPTIONS", "/health", 204, "")
     assert options.getheader("Allow") == "GET, HEAD, OPTIONS"
     check("OPTIONS", "/explicit-options", 200, "explicit")
+    if ARGS.cors:
+        cors_path = "/health" if ARGS.cors == "global" else "/api/ping"
+        origin = "https://allowed.example"
+        simple = check("GET", cors_path, 200,
+                       {"status": "ok"} if ARGS.cors == "global" else "pong",
+                       headers={"Origin": origin})
+        assert simple.getheader("Access-Control-Allow-Origin") == origin
+        assert simple.getheader("Access-Control-Allow-Credentials") == "true"
+        assert simple.getheader("Access-Control-Expose-Headers") == "X-Visible"
+        assert "Origin" in simple.getheader("Vary")
+        denied_simple = check("GET", cors_path, 200,
+                              {"status": "ok"} if ARGS.cors == "global" else "pong",
+                              headers={"Origin": "https://denied.example"})
+        assert denied_simple.getheader("Access-Control-Allow-Origin") is None
+        preflight_headers = {"Origin": origin,
+                             "Access-Control-Request-Method": "GET",
+                             "Access-Control-Request-Headers": "X-Token"}
+        preflight = check("OPTIONS", cors_path, 204, "", headers=preflight_headers)
+        assert preflight.getheader("Access-Control-Allow-Origin") == origin
+        assert preflight.getheader("Access-Control-Allow-Methods") == "GET, POST, PATCH"
+        assert preflight.getheader("Access-Control-Allow-Headers") == "X-Token"
+        assert preflight.getheader("Access-Control-Max-Age") == "600"
+        assert preflight.getheader("Allow") == "GET, HEAD, OPTIONS"
+        assert all(name in preflight.getheader("Vary") for name in
+                   ("Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers"))
+        denied = check("OPTIONS", cors_path, 403, "CORS preflight denied",
+                       headers={**preflight_headers, "Origin": "https://denied.example"})
+        assert denied.getheader("Access-Control-Allow-Origin") is None
+        check("OPTIONS", cors_path, 403, "CORS preflight denied",
+              headers={**preflight_headers, "Access-Control-Request-Method": "POST"})
+        check("OPTIONS", cors_path, 403, "CORS preflight denied",
+              headers={**preflight_headers, "Access-Control-Request-Headers": "X-Other"})
+        if ARGS.cors == "global":
+            varied = check("GET", "/cors-vary", 200, "vary",
+                           headers={"Origin": origin})
+            assert varied.getheader("Vary") == "Accept-Encoding, Origin"
+            explicit = check("OPTIONS", "/explicit-options", 200, "explicit",
+                             headers=preflight_headers)
+            assert explicit.getheader("Access-Control-Allow-Origin") == origin
     check("OPTIONS", "/not-a-route", 404,
           {"error": "custom_not_found"} if ARGS.custom_errors else "Not Found")
     assert connection.sock is first_socket, "HTTP/1.1 connection was not reused"

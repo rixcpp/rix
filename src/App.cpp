@@ -172,6 +172,13 @@ namespace rix
     return *this;
   }
 
+  std::string_view Response::header_value(std::string_view name) const noexcept
+  {
+    for (const auto &field : value_.headers)
+      if (equal_ci(field.name, name)) return field.value;
+    return {};
+  }
+
   Response &Response::text(std::string_view value)
   {
     if (value_.status_code == 204 || value_.status_code == 205 || value_.status_code == 304)
@@ -310,6 +317,7 @@ namespace rix
     if (path.empty() || path.front() != '/') return result;
     const auto actual = segments(path);
     std::size_t selected_specificity = 0;
+    std::size_t path_specificity = 0;
     const Route *head_fallback = nullptr;
     std::vector<std::pair<std::string, std::string>> fallback_params;
     std::size_t fallback_specificity = 0;
@@ -331,6 +339,9 @@ namespace rix
         else ++specificity;
       }
       if (!match) continue;
+      if (!result.path_route || specificity > path_specificity)
+      { result.path_route = &route; result.path_params = params;
+        path_specificity = specificity; }
       if (std::find(result.allowed_methods.begin(), result.allowed_methods.end(),
                     route.method) == result.allowed_methods.end())
         result.allowed_methods.push_back(route.method);
@@ -364,42 +375,62 @@ namespace rix
     if (path.empty() || path.front() != '/')
     { Response bad; bad.status(400).text("Bad Request"); return bad; }
     auto selected = select(request.method, path);
-    if (selected.route)
+    if (selected.allowed_methods.empty())
+      return render_error(request, {}, {ErrorKind::NotFound});
+    std::string allowed;
+    for (const auto method_name : {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+      if (std::find(selected.allowed_methods.begin(), selected.allowed_methods.end(),
+                    method_name) != selected.allowed_methods.end())
+      { if (!allowed.empty()) allowed += ", "; allowed += method_name; }
+
+    const Route *middleware_route = selected.route;
+    auto params = selected.params;
+    if (!middleware_route && request.method == "OPTIONS")
     {
-      try
+      for (const auto &header : request.headers)
       {
-        Request web_request{request, selected.params, stream};
-        const auto global_count = middleware_.size();
-        auto invoke = [&](auto &&self, std::size_t index) -> Response
+        if (!equal_ci(header.name, "Access-Control-Request-Method")) continue;
+        auto target = select(header.value, path);
+        if (target.route)
         {
-          if (index == global_count + selected.route->middleware.size())
-            return selected.route->handler(web_request);
-          const auto &item = index < global_count
-              ? middleware_[index] : selected.route->middleware[index - global_count];
-          Next next{[&] { return self(self, index + 1); }};
-          return item(web_request, next);
-        };
-        return invoke(invoke, 0);
+          middleware_route = target.route;
+          params = std::move(target.params);
       }
-      catch (const ValidationFailure &failure)
-      { return render_error(request, selected.params,
-                            {ErrorKind::Validation, {}, failure.field(), failure.message()}); }
-      catch (...)
-      { return render_error(request, selected.params,
-                            {ErrorKind::Internal, {}, {}, {}, std::current_exception()}); }
+        else if (selected.path_route)
+        {
+          middleware_route = selected.path_route;
+          params = selected.path_params;
+        }
+        break;
+      }
     }
-    if (!selected.allowed_methods.empty())
+    try
     {
-      std::string allowed;
-      for (const auto method_name : {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
-        if (std::find(selected.allowed_methods.begin(), selected.allowed_methods.end(),
-                      method_name) != selected.allowed_methods.end())
-        { if (!allowed.empty()) allowed += ", "; allowed += method_name; }
-      if (request.method == "OPTIONS")
-      { Response response; return response.no_content().header("Allow", allowed); }
-      return render_error(request, {}, {ErrorKind::MethodNotAllowed, allowed});
+      Request web_request{request, params, stream, allowed};
+      const auto global_count = middleware_.size();
+      const auto route_count = middleware_route ? middleware_route->middleware.size() : 0;
+      auto invoke = [&](auto &&self, std::size_t index) -> Response
+      {
+        if (index == global_count + route_count)
+        {
+          if (selected.route) return selected.route->handler(web_request);
+          if (request.method == "OPTIONS")
+          { Response response; return response.no_content().header("Allow", allowed); }
+          return render_error(request, params, {ErrorKind::MethodNotAllowed, allowed});
+        }
+        const auto &item = index < global_count
+            ? middleware_[index] : middleware_route->middleware[index - global_count];
+        Next next{[&] { return self(self, index + 1); }};
+        return item(web_request, next);
+      };
+      return invoke(invoke, 0);
     }
-    return render_error(request, {}, {ErrorKind::NotFound});
+    catch (const ValidationFailure &failure)
+    { return render_error(request, params,
+                          {ErrorKind::Validation, {}, failure.field(), failure.message()}); }
+    catch (...)
+    { return render_error(request, params,
+                          {ErrorKind::Internal, {}, {}, {}, std::current_exception()}); }
   }
 
   vix::Result<ServerStats> App::run(std::uint16_t port)

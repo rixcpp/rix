@@ -55,4 +55,19 @@ int main()
   try { (void)next(); }
   catch (const std::logic_error &) { second_call = true; }
   CHECK(second_call);
+
+  rix::CorsPolicy invalid_cors;
+  invalid_cors.origins = {"*"};
+  invalid_cors.methods = {"GET"};
+  invalid_cors.credentials = true;
+  bool rejected_cors = false;
+  try { (void)rix::cors(invalid_cors); }
+  catch (const std::invalid_argument &) { rejected_cors = true; }
+  CHECK(rejected_cors);
+  invalid_cors.credentials = false;
+  invalid_cors.origins = {"https://bad.example\r\nInjected: yes"};
+  rejected_cors = false;
+  try { (void)rix::cors(invalid_cors); }
+  catch (const std::invalid_argument &) { rejected_cors = true; }
+  CHECK(rejected_cors);
 }

@@ -22,6 +22,7 @@ namespace rix
     Response &no_content() { return status(204); }
     Response &not_modified() { return status(304); }
     Response &header(std::string name, std::string value);
+    [[nodiscard]] std::string_view header_value(std::string_view name) const noexcept;
     Response &text(std::string_view value);
     Response &json(const Json &value);
     Response &file(std::string path,

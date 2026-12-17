@@ -94,6 +94,19 @@ Existing `Validation::error()` callers retain their direct response behavior.
 Errors detected after response transmission begins, and network failures,
 retire the exchange; Rix does not send a second response on that connection.
 
+`<rix/Cors.hpp>` provides `CorsPolicy` and `cors(policy)` middleware for
+`App::use` or a route group. Configure exact HTTP(S) origins, allowed methods
+and request headers; exposed headers, credentials and preflight max age are
+optional. A wildcard origin is allowed only without credentials. Invalid
+policy values throw at construction. A permitted preflight must request a
+method both allowed by policy and registered for the path. It runs through
+OPTIONS handling and receives CORS headers plus the route's `Allow` header;
+an explicit OPTIONS handler still supplies its own response. Denied preflights
+return 403 without `Access-Control-Allow-Origin`. A denied simple request runs
+the route without that header. Exact-origin responses set `Vary: Origin`;
+preflights also vary on requested method and headers. Register CORS once at
+the intended scope; nested policies are not combined into a single policy.
+
 For binary transfers, `stream_post` provides bounded request chunks through
 `Request::read_body` or `save_to(new_path)`. `save_to` uses Vix Files and removes
 an incomplete newly created file. `Response::file(path)` sends a file in bounded

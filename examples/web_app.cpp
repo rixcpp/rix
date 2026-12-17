@@ -1,6 +1,7 @@
 #include <rix/rix.hpp>
 
 #include <iostream>
+#include <utility>
 
 int main()
 {
@@ -14,7 +15,10 @@ int main()
   app.patch("/packages/{name}", [](const rix::Request &req)
   { return rix::json("updated", req.param("name")); });
   auto api = app.group("/api");
-  api.use([](rix::Request &, rix::Next &next) { return next(); });
+  rix::CorsPolicy cors_policy;
+  cors_policy.origins = {"http://localhost:3000"};
+  cors_policy.methods = {"GET"};
+  api.use(rix::cors(std::move(cors_policy)));
   auto packages = api.group("/packages");
   packages.get("/{name}", [](const rix::Request &req)
   { return rix::json("name", req.param("name")); });
