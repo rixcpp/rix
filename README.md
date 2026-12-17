@@ -142,7 +142,27 @@ chunks with `application/octet-stream` by default. The existing
 `max_stream_request_bytes`, `max_stream_response_bytes`, chunk size and
 operation deadlines apply. The [application infrastructure example](examples/app_infrastructure.cpp)
 shows these APIs. Uploads and downloads are single HTTP exchanges; Rix does
-not implement multipart or a storage service.
+not implement a storage service.
+
+For `multipart/form-data`, register a `stream_post` route and call
+`Request::multipart(MultipartOptions)`. Set `storage_directory` to a trusted,
+existing directory before accepting file parts. Rix parses the body in chunks,
+preserves repeated form field names and multiple file parts, and creates new
+files with generated names. Client supplied filenames remain untrusted metadata
+and cannot select storage paths. `MultipartForm::fields` contains ordered
+name/value pairs; `files` contains field name, filename, content type, generated
+path and size. The application owns completed files after a successful parse.
+Any parse, limit, connection or write failure removes files created during that
+parse. Configure total, part, field, part-count, file-count and header limits;
+the server's stream limit and operation deadline also apply. Malformed bodies
+return `malformed_multipart`, limits return `multipart_limit_exceeded`, and
+storage or transport errors retain their Vix identities. Map these errors to
+client responses in the handler. File uploads occupy a bounded handler worker
+until parsing and storage finish; large or slow uploads can exhaust those
+workers within the configured deadline. Multipart parsing does not decode
+field character sets or provide a persistent storage service. The
+[application example](examples/app_infrastructure.cpp) enables `/forms` when
+`RIX_EXAMPLE_UPLOAD_DIR` names a trusted directory.
 
 **Implemented:** a C++20 native Vix library with both the original sequential
 `HttpServer`/`HttpsServer` and bounded multi-connection

@@ -39,6 +39,31 @@ int main(int argc, char **argv)
   });
   app.get("/artifact", [path]() -> rix::Response
   { rix::Response response; return response.file(path); });
+  if (const char *directory = std::getenv("RIX_EXAMPLE_UPLOAD_DIR"))
+  {
+    rix::MultipartOptions options;
+    options.storage_directory = directory;
+    options.max_total_bytes = 8 * 1024 * 1024;
+    options.max_part_bytes = 4 * 1024 * 1024;
+    app.stream_post("/forms", [options](rix::Request &req) -> rix::Response
+    {
+      auto form = req.multipart(options);
+      rix::Response response;
+      if (!form)
+      {
+        const unsigned code = form.error().identity() == rix::multipart_limit_exceeded
+            ? 413 : form.error().identity() == rix::malformed_multipart ? 400 : 500;
+        return response.status(code).json("error", "upload_failed");
+      }
+      return response.created().json("fields", form.value().fields.size(),
+                                     "files", form.value().files.size());
+    }, [](rix::Request &req, rix::Next &next)
+    {
+      if (req.header("X-Demo-Key") != "example")
+      { rix::Response denied; return denied.status(401).json("error", "unauthorized"); }
+      return next();
+    });
+  }
 
   vix::Result<rix::ServerStats> result = [&]
   {

@@ -278,6 +278,42 @@ int main(int argc, char **argv)
       return response.created().json("bytes", stored.take());
     });
   }
+  if (const char *directory = std::getenv("RIX_TEST_MULTIPART_DIR"))
+  {
+    rix::MultipartOptions options;
+    options.storage_directory = directory;
+    options.max_total_bytes = 2 * 1024 * 1024;
+    options.max_part_bytes = 1024 * 1024;
+    options.max_field_bytes = 256;
+    options.max_parts = 6;
+    options.max_files = 2;
+    app.stream_post("/multipart", [options](rix::Request &req) -> rix::Response
+    {
+      auto form = req.multipart(options);
+      rix::Response response;
+      if (!form)
+      {
+        const auto status = form.error().identity() == rix::multipart_limit_exceeded
+            ? 413u : form.error().identity() == rix::malformed_multipart ? 400u : 500u;
+        return response.status(status).json("error", "multipart_failed");
+      }
+      rix::Json fields = rix::Json::array(), files = rix::Json::array();
+      for (const auto &[name, value] : form.value().fields)
+        fields.push_back(rix::json("name", name, "value", value));
+      for (const auto &file : form.value().files)
+        files.push_back(rix::json("name", file.field_name, "filename", file.filename,
+                                  "type", file.content_type, "path", file.path,
+                                  "size", file.size));
+      return response.json("fields", fields, "files", files);
+    });
+    options.storage_directory += "/missing-directory";
+    app.stream_post("/multipart-storage-fail", [options](rix::Request &req) -> rix::Response
+    {
+      auto form = req.multipart(options);
+      rix::Response response;
+      return response.status(form ? 200 : 500).json("error", form ? "unexpected" : "storage_failed");
+    });
+  }
   if (std::getenv("RIX_TEST_CUSTOM_ERRORS"))
   {
     app.on_error(rix::ErrorKind::NotFound,

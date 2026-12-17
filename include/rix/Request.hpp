@@ -2,6 +2,7 @@
 
 #include <rix/Json.hpp>
 #include <rix/Stream.hpp>
+#include <rix/Multipart.hpp>
 #include <vix/http/Http.hpp>
 #include <optional>
 #include <cstdint>
@@ -39,6 +40,8 @@ namespace rix
     { return {reinterpret_cast<const char *>(value_.body.data()), value_.body.size()}; }
     [[nodiscard]] std::optional<Json> json_body() const;
     [[nodiscard]] bool streaming() const noexcept { return stream_ != nullptr; }
+    [[nodiscard]] std::size_t stream_chunk_limit() const noexcept
+    { return stream_ ? stream_->chunk_limit() : 0; }
     [[nodiscard]] vix::Result<vix::http::StreamBodyChunk>
     read_body(std::span<std::byte> buffer)
     {
@@ -48,6 +51,8 @@ namespace rix
     }
     // Creates only a new destination; a failed or incomplete upload removes it.
     [[nodiscard]] vix::Result<std::uint64_t> save_to(std::string_view path);
+    [[nodiscard]] vix::Result<MultipartForm> multipart(const MultipartOptions &options = {})
+    { return parse_multipart(*this, options); }
     void set(std::string key, Json value) { context_.insert_or_assign(std::move(key), std::move(value)); }
     [[nodiscard]] const Json *context(std::string_view key) const
     {

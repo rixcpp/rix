@@ -37,7 +37,8 @@ if ARGS.https:
                    timeout=15, capture_output=True)
     extra = [str(cert), str(key)]
 artifact, partial = Path(WORK.name) / "artifact.bin", Path(WORK.name) / "partial.bin"
-env = dict(os.environ, RIX_TEST_ARTIFACT=str(artifact), RIX_TEST_PARTIAL=str(partial))
+env = dict(os.environ, RIX_TEST_ARTIFACT=str(artifact), RIX_TEST_PARTIAL=str(partial),
+           RIX_TEST_MULTIPART_DIR=WORK.name)
 if ARGS.custom_errors:
     env["RIX_TEST_CUSTOM_ERRORS"] = "1"
 if ARGS.cors:
@@ -277,6 +278,46 @@ try:
     assert hashlib.sha256(contents).digest() == hashlib.sha256(payload).digest()
     checks += 1
     check("GET", "/completed-transfers", 200, {"count": 2})
+    def multipart(parts, boundary="RixBoundary7"):
+        result = bytearray()
+        for name, value, filename in parts:
+            result.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"".encode())
+            if filename is not None:
+                result.extend(f"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream".encode())
+            result.extend(b"\r\n\r\n" + value + b"\r\n")
+        result.extend(f"--{boundary}--\r\n".encode())
+        return bytes(result)
+
+    mixed = multipart([("tag", b"one", None), ("tag", b"two", None),
+                       ("upload", b"binary\x00body", "a.bin"),
+                       ("upload", b"second", "b.bin")])
+    connection.request("POST", "/multipart", body=mixed,
+                       headers={"Content-Type": "multipart/form-data; boundary=RixBoundary7"})
+    reply = connection.getresponse()
+    parsed = json.loads(reply.read())
+    assert reply.status == 200 and parsed["fields"] == [
+        {"name": "tag", "value": "one"}, {"name": "tag", "value": "two"}]
+    assert [item["filename"] for item in parsed["files"]] == ["a.bin", "b.bin"]
+    assert [Path(item["path"]).read_bytes() for item in parsed["files"]] == [
+        b"binary\x00body", b"second"]
+    checks += 1
+    created = set(Path(WORK.name).glob("rix-upload-*"))
+    for bad_body, expected in (
+            (b"not multipart", 400),
+            (multipart([("upload", b"bad", "../escape")]), 400),
+            (multipart([("tag", b"x" * 257, None)]), 413),
+            (multipart([("upload", b"x" * (1024 * 1024 + 1), "large")]), 413),
+            (multipart([("upload", b"a", "one"), ("upload", b"b", "two"),
+                        ("upload", b"c", "three")]), 413),
+            (multipart([("upload", b"first", "one")])[:-8], 400)):
+        check("POST", "/multipart", expected, {"error": "multipart_failed"},
+              headers={"Content-Type": "multipart/form-data; boundary=RixBoundary7"},
+              payload=bad_body)
+        assert set(Path(WORK.name).glob("rix-upload-*")) == created
+    check("POST", "/multipart-storage-fail", 500, {"error": "storage_failed"},
+          headers={"Content-Type": "multipart/form-data; boundary=RixBoundary7"},
+          payload=multipart([("upload", b"data", "safe.bin")]))
+    assert set(Path(WORK.name).glob("rix-upload-*")) == created
     interrupted = socket.create_connection(("127.0.0.1", port), timeout=3)
     if ARGS.https:
         interrupted = context.wrap_socket(interrupted, server_hostname="localhost")
@@ -288,6 +329,26 @@ try:
             break
         time.sleep(0.05)
     assert not partial.exists(), "incomplete upload was retained"
+    checks += 1
+    interrupted = socket.create_connection(("127.0.0.1", port), timeout=3)
+    if ARGS.https:
+        interrupted = context.wrap_socket(interrupted, server_hostname="localhost")
+    interrupted.sendall(b"POST /multipart HTTP/1.1\r\nHost: localhost\r\n"
+                        b"Content-Type: multipart/form-data; boundary=RixBoundary7\r\n"
+                        b"Content-Length: 100000\r\n\r\n"
+                        b"--RixBoundary7\r\nContent-Disposition: form-data; "
+                        b"name=\"upload\"; filename=\"safe.bin\"\r\n\r\npartial")
+    for _ in range(40):
+        if set(Path(WORK.name).glob("rix-upload-*")) != created:
+            break
+        time.sleep(0.025)
+    assert set(Path(WORK.name).glob("rix-upload-*")) != created, "upload file was not created"
+    interrupted.close()
+    for _ in range(30):
+        if set(Path(WORK.name).glob("rix-upload-*")) == created:
+            break
+        time.sleep(0.05)
+    assert set(Path(WORK.name).glob("rix-upload-*")) == created
     checks += 1
     connection.close()
     process.stdin.write("\n")
