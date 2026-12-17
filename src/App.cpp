@@ -112,10 +112,13 @@ namespace rix
   { return std::string_view(value_.target).substr(0, value_.target.find('?')); }
 
   std::string_view Request::query(std::string_view name) const noexcept
+  { return query_value(name).value_or(std::string_view{}); }
+
+  std::optional<std::string_view> Request::query_value(std::string_view name) const noexcept
   {
     auto target = std::string_view(value_.target);
     const auto question = target.find('?');
-    if (question == target.npos) return {};
+    if (question == target.npos) return std::nullopt;
     target.remove_prefix(question + 1);
     while (!target.empty())
     {
@@ -127,13 +130,16 @@ namespace rix
       if (ampersand == target.npos) break;
       target.remove_prefix(ampersand + 1);
     }
-    return {};
+    return std::nullopt;
   }
 
   std::string_view Request::param(std::string_view name) const noexcept
+  { return param_value(name).value_or(std::string_view{}); }
+
+  std::optional<std::string_view> Request::param_value(std::string_view name) const noexcept
   {
     for (const auto &[key, value] : params_) if (key == name) return value;
-    return {};
+    return std::nullopt;
   }
 
   std::string_view Request::header(std::string_view name) const noexcept

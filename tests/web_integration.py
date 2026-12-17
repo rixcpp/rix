@@ -208,6 +208,45 @@ try:
           {"field": "name"} if ARGS.custom_errors else
           {"error": "validation_failed", "field": "name", "message": "field is required"},
           payload='{}')
+    valid_advanced = {"user": {"name": "Ada", "age": 120},
+                      "tags": ["a"], "score": 1.0, "active": True}
+    check("POST", "/advanced/item?limit=1", 200,
+          {"name": "Ada", "id": "item"}, payload=json.dumps(valid_advanced))
+    check("POST", "/advanced/item?limit=10&tag=stable", 200,
+          {"name": "Ada", "id": "item"}, payload=json.dumps(valid_advanced))
+
+    def reject_advanced(body, field, path="/advanced/item?limit=1"):
+        global checks
+        connection.request("POST", path, body=body)
+        result = connection.getresponse()
+        data = json.loads(result.read())
+        assert result.status == 400 and data["field"] == field, (path, result.status, data)
+        if not ARGS.custom_errors:
+            assert data["error"] == "validation_failed" and data["message"]
+        checks += 1
+
+    reject_advanced("{", "body")
+    for changes, field in (
+            ({"user": "wrong"}, "/user"),
+            ({"user": {"age": 5}}, "/user/name"),
+            ({"user": {"name": 4, "age": 5}}, "/user/name"),
+            ({"user": {"name": "Eve", "age": 5}}, "/user/name"),
+            ({"user": {"name": "Bob", "age": 5}}, "/user/name"),
+            ({"tags": []}, "tags"),
+            ({"tags": ["a", 2]}, "tags[1]"),
+            ({"score": 1.1}, "score"),
+            ({"score": "high"}, "score"),
+            ({"user": {"name": "Ada", "age": 121}}, "/user/age"),
+            ({"active": "yes"}, "active"),
+            ({"note": 4}, "note")):
+        invalid = dict(valid_advanced, **changes)
+        reject_advanced(json.dumps(invalid), field)
+    reject_advanced(json.dumps(valid_advanced), "query.limit", "/advanced/item?limit=0")
+    reject_advanced(json.dumps(valid_advanced), "query.limit", "/advanced/item?limit=foo")
+    reject_advanced(json.dumps(valid_advanced), "query.tag",
+                    "/advanced/item?limit=1&tag=other")
+    reject_advanced(json.dumps(valid_advanced), "param.id",
+                    "/advanced/1234567890123?limit=1")
     for invalid in ("{", "{}", '{"name":7,"count":2,"available":true}',
                     '{"name":"x","count":101,"available":true}',
                     '{"name":"x","count":2,"available":"yes"}'):

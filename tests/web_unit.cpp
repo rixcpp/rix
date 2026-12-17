@@ -75,6 +75,20 @@ int main()
   try { rix::Response bad; bad.cookie("bad\r\nname", "value"); }
   catch (const std::invalid_argument &) { invalid_cookie = true; }
   CHECK(invalid_cookie);
+
+  rix::ValidationRules rules;
+  rix::ValidationRule bad_rule;
+  bad_rule.name = "count";
+  bad_rule.type = rix::ValidationType::Integer;
+  bad_rule.minimum_length = 1;
+  bool rejected_rule = false;
+  try { rules.add(bad_rule); }
+  catch (const std::invalid_argument &) { rejected_rule = true; }
+  CHECK(rejected_rule);
+  raw.target = "/items?empty=&count=0";
+  CHECK(request.query_value("empty").has_value());
+  CHECK(request.query_value("empty")->empty());
+  CHECK(!request.query_value("missing"));
   invalid_cookie = false;
   try { rix::Response bad; bad.cookie("name", "bad;value"); }
   catch (const std::invalid_argument &) { invalid_cookie = true; }

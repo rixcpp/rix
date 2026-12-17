@@ -34,6 +34,19 @@ int main()
     return response.cookie("visited", std::string(req.cookie("visited").value_or("yes")))
                    .text("cookie set");
   });
+  rix::ValidationRules rules;
+  rix::ValidationRule name_rule;
+  name_rule.name = "name";
+  name_rule.type = rix::ValidationType::String;
+  name_rule.minimum_length = 1;
+  name_rule.maximum_length = 32;
+  rules.add(std::move(name_rule));
+  app.post("/rules", [rules](const rix::Request &req)
+  {
+    rix::Validation valid{req};
+    valid.apply(rules).require_valid();
+    return rix::json("name", valid.value().at("name"));
+  });
 
   auto result = app.run(8080);
   if (!result)

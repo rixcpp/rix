@@ -121,6 +121,20 @@ headers are sent. Cookie values are raw ASCII cookie octets; encode other
 application data before setting them. These APIs do not provide a session
 store or signed cookies.
 
+`<rix/ValidationRules.hpp>` adds reusable `ValidationRules` collections.
+Each `ValidationRule` names a body field (a literal top-level key or JSON
+Pointer such as `/user/name`), query value, or route parameter. Set a type,
+required/optional flag, string/array/object length limits, numeric bounds,
+allowed JSON values, optional array element type, and an optional custom
+predicate. Apply the same rules in multiple handlers with
+`Validation{req}.apply(rules)`, then call `require_valid()` or inspect
+`error()`. Rules stop at the first failure and return the existing structured
+400 format. JSON body types are checked without coercion. Integer, number,
+and boolean query or path rules explicitly parse raw text; no URL decoding is
+performed. A throwing custom predicate is an application error handled as
+500 by `App`, while a predicate returning false produces its configured
+validation message. Rule configuration errors throw at registration.
+
 For binary transfers, `stream_post` provides bounded request chunks through
 `Request::read_body` or `save_to(new_path)`. `save_to` uses Vix Files and removes
 an incomplete newly created file. `Response::file(path)` sends a file in bounded

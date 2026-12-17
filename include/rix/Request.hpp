@@ -29,7 +29,9 @@ namespace rix
     [[nodiscard]] std::string_view target() const noexcept { return value_.target; }
     [[nodiscard]] std::string_view path() const noexcept;
     [[nodiscard]] std::string_view query(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> query_value(std::string_view name) const noexcept;
     [[nodiscard]] std::string_view param(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> param_value(std::string_view name) const noexcept;
     [[nodiscard]] std::string_view header(std::string_view name) const noexcept;
     // Returns the first syntactically valid matching cookie, without decoding.
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;

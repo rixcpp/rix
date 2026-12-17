@@ -13,6 +13,7 @@
 
 namespace rix
 {
+  class ValidationRules;
   class Validation final
   {
   public:
@@ -91,6 +92,7 @@ namespace rix
     { return check_text("query", name, request_.query(name), minimum, maximum); }
 
     [[nodiscard]] const Json &value() const noexcept { return body_; }
+    Validation &apply(const ValidationRules &rules);
     // Use inside an App handler to invoke its configured validation error
     // handler. Existing error() callers retain their current behavior.
     void require_valid() const

@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 int main(int argc, char **argv)
 {
@@ -160,6 +161,78 @@ int main(int argc, char **argv)
     valid.string("name", 1, 8);
     valid.require_valid();
     return rix::json("name", valid.value().at("name"));
+  });
+  rix::ValidationRules advanced_rules;
+  {
+    rix::ValidationRule user;
+    user.name = "/user";
+    user.type = rix::ValidationType::Object;
+    advanced_rules.add(std::move(user));
+    rix::ValidationRule name;
+    name.name = "/user/name";
+    name.type = rix::ValidationType::String;
+    name.minimum_length = 2;
+    name.maximum_length = 8;
+    name.allowed_values = {"Ada", "Bob"};
+    name.custom = [](const rix::Json &value) { return value.get<std::string>() != "Bob"; };
+    name.custom_message = "name is reserved";
+    advanced_rules.add(std::move(name));
+    rix::ValidationRule tags;
+    tags.name = "tags";
+    tags.type = rix::ValidationType::Array;
+    tags.minimum_length = 1;
+    tags.maximum_length = 2;
+    tags.element_type = rix::ValidationType::String;
+    advanced_rules.add(std::move(tags));
+    rix::ValidationRule score;
+    score.name = "score";
+    score.type = rix::ValidationType::Number;
+    score.minimum_number = 0;
+    score.maximum_number = 1;
+    advanced_rules.add(std::move(score));
+    rix::ValidationRule age;
+    age.name = "/user/age";
+    age.type = rix::ValidationType::Integer;
+    age.minimum_number = 0;
+    age.maximum_number = 120;
+    advanced_rules.add(std::move(age));
+    rix::ValidationRule active;
+    active.name = "active";
+    active.type = rix::ValidationType::Boolean;
+    advanced_rules.add(std::move(active));
+    rix::ValidationRule note;
+    note.name = "note";
+    note.type = rix::ValidationType::String;
+    note.required = false;
+    advanced_rules.add(std::move(note));
+    rix::ValidationRule limit;
+    limit.source = rix::ValidationSource::Query;
+    limit.name = "limit";
+    limit.type = rix::ValidationType::Integer;
+    limit.minimum_number = 1;
+    limit.maximum_number = 10;
+    advanced_rules.add(std::move(limit));
+    rix::ValidationRule tag;
+    tag.source = rix::ValidationSource::Query;
+    tag.name = "tag";
+    tag.type = rix::ValidationType::String;
+    tag.required = false;
+    tag.allowed_values = {"stable", "beta"};
+    advanced_rules.add(std::move(tag));
+    rix::ValidationRule id;
+    id.source = rix::ValidationSource::Param;
+    id.name = "id";
+    id.type = rix::ValidationType::String;
+    id.minimum_length = 1;
+    id.maximum_length = 12;
+    advanced_rules.add(std::move(id));
+  }
+  app.post("/advanced/{id}", [advanced_rules](const rix::Request &req)
+  {
+    rix::Validation valid{req};
+    valid.apply(advanced_rules).require_valid();
+    return rix::json("name", valid.value().at("user").at("name"),
+                     "id", req.param("id"));
   });
   app.get("/validate/{name}", [](const rix::Request &req) -> rix::Response
   {
