@@ -1,58 +1,174 @@
+/**
+ * @file http_server.cpp
+ * @brief Basic HTTP server example for Rix.
+ *
+ * @details
+ * Demonstrates the initialization, execution, and shutdown
+ * of a single-connection HTTP server using the Rix API.
+ *
+ * This example provides:
+ * - Command-line TCP port configuration.
+ * - Numeric port validation.
+ * - HTTP server initialization.
+ * - Local endpoint discovery.
+ * - HTTP request handling.
+ * - HTTP response construction.
+ * - Explicit server shutdown.
+ * - Console output through vix::print.
+ *
+ * @par Command-line arguments
+ * The program accepts one argument specifying the TCP
+ * listening port.
+ *
+ * Port 0 requests an available port from the operating system.
+ *
+ * @par Request handling
+ * GET /health returns a plain-text response containing RIX_OK.
+ *
+ * Other request targets receive HTTP 404 with NOT_FOUND
+ * in the response body.
+ *
+ * @par Server execution
+ * The server processes one connection through serve_one().
+ *
+ * After the operation completes, the listening server
+ * is explicitly closed.
+ *
+ * @par Output
+ * The selected TCP port is reported using the format:
+ *
+ * LISTENING <port>
+ *
+ * Standard output is explicitly flushed after this message
+ * so external integration tests can detect server readiness.
+ *
+ * @par Error handling
+ * Invalid arguments and initialization failures return 2.
+ *
+ * A request-processing or shutdown failure returns 1.
+ *
+ * @see rix::HttpServer
+ * @see rix::ServerConfig
+ * @see vix::http::Request
+ * @see vix::http::Response
+ * @see vix::print
+ */
+
 #include <rix/Server.hpp>
+#include <vix/Print.hpp>
 
 #include <charconv>
 #include <cstddef>
-#include <iostream>
+#include <cstdint>
+#include <cstdio>
 #include <string_view>
+#include <utility>
 
 namespace
 {
-  bool port_from(std::string_view text, std::uint16_t &port)
+  bool port_from(
+      std::string_view text,
+      std::uint16_t &port)
   {
     unsigned value{};
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value > 65535)
+
+    const auto parsed = std::from_chars(
+        text.data(),
+        text.data() + text.size(),
+        value);
+
+    if (parsed.ec != std::errc{} ||
+        parsed.ptr != text.data() + text.size() ||
+        value > 65535)
+    {
       return false;
+    }
+
     port = static_cast<std::uint16_t>(value);
+
     return true;
   }
 
-  vix::Result<vix::http::Response> handle(const vix::http::Request &request)
+  vix::Result<vix::http::Response> handle(
+      const vix::http::Request &request)
   {
     vix::http::Response response;
-    const std::string_view body = request.target == "/health" ? "RIX_OK" : "NOT_FOUND";
+
+    const std::string_view body =
+        request.target == "/health"
+            ? "RIX_OK"
+            : "NOT_FOUND";
+
     if (request.target != "/health")
     {
       response.status_code = 404;
       response.reason = "Not Found";
     }
-    response.headers.push_back({"Content-Type", "text/plain"});
-    for (char c : body) response.body.push_back(static_cast<std::byte>(c));
+
+    response.headers.push_back({"Content-Type",
+                                "text/plain"});
+
+    for (char c : body)
+    {
+      response.body.push_back(
+          static_cast<std::byte>(c));
+    }
+
     return response;
   }
-}
+
+} // namespace
 
 int main(int argc, char **argv)
 {
   rix::ServerConfig config;
-  if (argc != 2 || !port_from(argv[1], config.port))
+
+  if (argc != 2 ||
+      !port_from(argv[1], config.port))
   {
-    std::cerr << "usage: http_example <port|0>\n";
+    (void)vix::print("usage: http_example <port|0>");
+
     return 2;
   }
-  auto started = rix::HttpServer::start(std::move(config));
+
+  auto started = rix::HttpServer::start(
+      std::move(config));
+
   if (!started)
   {
-    std::cerr << started.error().message() << '\n';
+    (void)vix::print(started.error().message());
+
     return 2;
   }
+
   auto server = started.take();
+
   auto endpoint = server.local_endpoint();
-  if (!endpoint) return 2;
-  std::cout << "LISTENING " << endpoint.value().port() << std::endl;
+
+  if (!endpoint)
+    return 2;
+
+  if (!vix::print(
+          "LISTENING",
+          endpoint.value().port()) ||
+      std::fflush(stdout) != 0)
+  {
+    return 2;
+  }
+
   auto served = server.serve_one(handle);
-  if (!served) std::cerr << served.error().message() << '\n';
+
+  if (!served)
+  {
+    (void)vix::print(served.error().message());
+  }
+
   auto closed = server.close();
-  if (!closed) std::cerr << closed.error().message() << '\n';
+
+  if (!closed)
+  {
+    (void)vix::print(closed.error().message());
+  }
+
   return served && closed ? 0 : 1;
 }

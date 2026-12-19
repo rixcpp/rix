@@ -1,5 +1,30 @@
 #!/usr/bin/env python3
-"""Bounded external-client checks for Rix application infrastructure."""
+"""Rix application integration tests using external HTTP and HTTPS clients.
+
+File: tests/web_integration.py
+
+Description:
+    Build and launch the Rix web-contract test application, then exercise its
+    HTTP and HTTPS interfaces from independent Python clients.
+
+    The checks cover routing, persistent connections, middleware, CORS, cookies,
+    custom errors, validation, file transfers, multipart uploads, and SSE.
+    They also exercise interrupted transfers, resource limits, connection
+    shutdown, and response completion callbacks.
+
+Execution:
+    The script starts the application with Vix, creates temporary test assets,
+    verifies response status and content, and cleans up the child process and
+    temporary files after execution.
+
+    Optional flags select development builds, TLS, custom error handlers, and
+    the scope of CORS middleware.
+
+Notes:
+    The tests require Vix and, for HTTPS mode, OpenSSL in the execution
+    environment. A successful run checks the selected integration scenarios;
+    it does not constitute a complete security or concurrency audit.
+"""
 
 import argparse
 import http.client
@@ -24,28 +49,55 @@ PARSER.add_argument("--custom-errors", action="store_true")
 PARSER.add_argument("--cors", choices=("global", "group"))
 ARGS = PARSER.parse_args()
 MODE = [] if ARGS.development else ["-r"]
-subprocess.run(["vix", "build", "web_contract", *MODE], cwd=ROOT, check=True,
-               timeout=90, capture_output=True, text=True)
+subprocess.run(
+    ["vix", "build", "web_contract", *MODE],
+    cwd=ROOT,
+    check=True,
+    timeout=90,
+    capture_output=True,
+    text=True
+)
+
 WORK = tempfile.TemporaryDirectory(prefix="rix-web-contract-")
 extra = []
 if ARGS.https:
     cert, key = Path(WORK.name) / "cert.pem", Path(WORK.name) / "key.pem"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                    "-days", "1", "-subj", "/CN=localhost",
-                    "-addext", "subjectAltName=DNS:localhost",
-                    "-keyout", str(key), "-out", str(cert)], check=True,
-                   timeout=15, capture_output=True)
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-days", "1", "-subj", "/CN=localhost",
+            "-addext", "subjectAltName=DNS:localhost",
+            "-keyout", str(key), "-out", str(cert)
+        ],
+        check=True,
+        timeout=15,
+        capture_output=True
+    )
     extra = [str(cert), str(key)]
+
 artifact, partial = Path(WORK.name) / "artifact.bin", Path(WORK.name) / "partial.bin"
-env = dict(os.environ, RIX_TEST_ARTIFACT=str(artifact), RIX_TEST_PARTIAL=str(partial),
-           RIX_TEST_MULTIPART_DIR=WORK.name)
+
+env = dict(
+    os.environ,
+    RIX_TEST_ARTIFACT=str(artifact),
+    RIX_TEST_PARTIAL=str(partial),
+    RIX_TEST_MULTIPART_DIR=WORK.name
+)
 if ARGS.custom_errors:
     env["RIX_TEST_CUSTOM_ERRORS"] = "1"
 if ARGS.cors:
     env["RIX_TEST_CORS"] = ARGS.cors
-process = subprocess.Popen(["vix", "run", "web_contract", *MODE, "--", *extra], cwd=ROOT,
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, text=True, env=env)
+
+process = subprocess.Popen(
+    ["vix", "run", "web_contract", *MODE, "--", *extra],
+    cwd=ROOT,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    env=env
+)
+
 checks = 0
 try:
     assert select.select([process.stdout], [], [], 90 if ARGS.development else 20)[0]
@@ -53,8 +105,9 @@ try:
     port = int(re.fullmatch(r"LISTENING (\d+)", ready).group(1))
     if ARGS.https:
         context = ssl.create_default_context(cafile=str(cert))
-        connection = http.client.HTTPSConnection("localhost", port, timeout=4,
-                                                 context=context)
+        connection = http.client.HTTPSConnection(
+            "localhost", port, timeout=4, context=context
+        )
     else:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
 
@@ -127,6 +180,7 @@ try:
             explicit = check("OPTIONS", "/explicit-options", 200, "explicit",
                              headers=preflight_headers)
             assert explicit.getheader("Access-Control-Allow-Origin") == origin
+
     check("OPTIONS", "/not-a-route", 404,
           {"error": "custom_not_found"} if ARGS.custom_errors else "Not Found")
     assert connection.sock is first_socket, "HTTP/1.1 connection was not reused"
@@ -141,6 +195,7 @@ try:
             check("GET", "/", 200, "Hello from Rix!")
             assert connection.sock is first_socket
         assert time.monotonic() - started < 1.0, "persistent buffered replies stalled"
+
     check("GET", "/packages/static", 200, "static")
     check("GET", "/api/ping", 200, "pong")
     grouped = check("GET", "/api/projects/demo/item", 200,
@@ -160,6 +215,7 @@ try:
           headers={"Cookie": "session=bad,comma; session=good; other=x"})
     check("GET", "/cookies/read", 200, {"session": None},
           headers={"Cookie": 'session="unterminated'})
+
     cookies = check("GET", "/cookies/set", 200, "cookies")
     set_cookies = cookies.msg.get_all("Set-Cookie")
     assert set_cookies is not None and len(set_cookies) == 3, set_cookies
@@ -169,6 +225,7 @@ try:
     assert set_cookies[2].startswith("session=; Path=/app; Domain=example.com")
     assert "; Max-Age=0" in set_cookies[2]
     assert "; Expires=Thu, 01 Jan 1970 00:00:00 GMT" in set_cookies[2]
+
     check("GET", "/empty", 204, "")
     check("GET", "/unchanged", 304, "")
     check("GET", "/discard", 204, "")
@@ -185,6 +242,7 @@ try:
     check("GET", "/fail", 500,
           {"error": "custom_internal", "diagnostic_available": True}
           if ARGS.custom_errors else "Internal Server Error")
+
     invalid = socket.create_connection(("127.0.0.1", port), timeout=3)
     if ARGS.https:
         invalid = context.wrap_socket(invalid, server_hostname="localhost")
@@ -196,7 +254,9 @@ try:
     except (ConnectionResetError, ssl.SSLError):
         pass
     invalid.close()
+
     check("GET", "/health", 200, {"status": "ok"})
+
     check("GET", "/protected", 401, {"error": "unauthorized"})
     authorized = check("GET", "/protected", 200, {"trace": "inner"},
                        headers={"Authorization": "Bearer test"})
@@ -209,6 +269,7 @@ try:
           {"field": "name"} if ARGS.custom_errors else
           {"error": "validation_failed", "field": "name", "message": "field is required"},
           payload='{}')
+
     valid_advanced = {"user": {"name": "Ada", "age": 120},
                       "tags": ["a"], "score": 1.0, "active": True}
     check("POST", "/advanced/item?limit=1", 200,
@@ -262,6 +323,7 @@ try:
           {"error": "custom_not_found"} if ARGS.custom_errors else "Not Found")
     check("GET", "/completed-transfers", 200, {"count": 0})
     assert not artifact.exists()
+
     payload = bytes(range(256)) * 4096
     check("POST", "/artifact", 201, {"bytes": len(payload)},
           headers={"Authorization": "Bearer test",
@@ -278,6 +340,7 @@ try:
     assert hashlib.sha256(contents).digest() == hashlib.sha256(payload).digest()
     checks += 1
     check("GET", "/completed-transfers", 200, {"count": 2})
+
     events = check("GET", "/sse", 200)
     assert events.getheader("Content-Type") == "text/event-stream; charset=utf-8"
     assert events.getheader("Cache-Control") == "no-cache"
@@ -290,6 +353,7 @@ try:
     checks += 1
     event_head = check("HEAD", "/sse", 200, "")
     assert event_head.getheader("Content-Type") == "text/event-stream; charset=utf-8"
+
     if ARGS.https:
         disconnect = http.client.HTTPSConnection("localhost", port, timeout=4,
                                                   context=context)
@@ -300,6 +364,7 @@ try:
     assert stream.status == 200 and stream.readline().startswith(b"id: 0")
     disconnect.close()
     checks += 1
+
     if ARGS.https:
         limited = http.client.HTTPSConnection("localhost", port, timeout=4,
                                               context=context)
@@ -315,6 +380,7 @@ try:
         assert incomplete.partial == b"data: first\n\n"
     limited.close()
     checks += 1
+
     slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
     slow.settimeout(4)
@@ -326,12 +392,17 @@ try:
     slow.close()
     check("GET", "/health", 200, {"status": "ok"})
     checks += 1
+
     def multipart(parts, boundary="RixBoundary7"):
         result = bytearray()
         for name, value, filename in parts:
-            result.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"".encode())
+            result.extend(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"".encode()
+            )
             if filename is not None:
-                result.extend(f"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream".encode())
+                result.extend(
+                    f"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream".encode()
+                )
             result.extend(b"\r\n\r\n" + value + b"\r\n")
         result.extend(f"--{boundary}--\r\n".encode())
         return bytes(result)
@@ -349,6 +420,7 @@ try:
     assert [Path(item["path"]).read_bytes() for item in parsed["files"]] == [
         b"binary\x00body", b"second"]
     checks += 1
+
     created = set(Path(WORK.name).glob("rix-upload-*"))
     for bad_body, expected in (
             (b"not multipart", 400),
@@ -366,6 +438,7 @@ try:
           headers={"Content-Type": "multipart/form-data; boundary=RixBoundary7"},
           payload=multipart([("upload", b"data", "safe.bin")]))
     assert set(Path(WORK.name).glob("rix-upload-*")) == created
+
     interrupted = socket.create_connection(("127.0.0.1", port), timeout=3)
     if ARGS.https:
         interrupted = context.wrap_socket(interrupted, server_hostname="localhost")
@@ -398,6 +471,7 @@ try:
         time.sleep(0.05)
     assert set(Path(WORK.name).glob("rix-upload-*")) == created
     checks += 1
+
     shutdown_stream = socket.create_connection(("127.0.0.1", port), timeout=4)
     if ARGS.https:
         shutdown_stream = context.wrap_socket(shutdown_stream, server_hostname="localhost")
@@ -405,6 +479,7 @@ try:
     initial = shutdown_stream.recv(4096)
     assert b"HTTP/1.1 200" in initial and b"text/event-stream" in initial
     checks += 1
+
     connection.close()
     process.stdin.write("\n")
     process.stdin.flush()

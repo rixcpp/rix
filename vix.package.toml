@@ -1,7 +1,15 @@
 format = 1
 
 [package]
-source = "git"
+source = "registry"
+registry = "vix"
+publisher = "rixcpp"
+name = "rix"
+version = "0.1.0"
+description = "A C++ web framework built on Vix."
+license = "MIT"
+repository = "https://github.com/rixcpp/rix"
+keywords = ["cpp", "web", "http", "https", "framework"]
 
 [integration]
 type = "native-vix"
