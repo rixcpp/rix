@@ -113,14 +113,17 @@ def main():
         except subprocess.TimeoutExpired:
             raise AssertionError(f"{name} did not stop within its test deadline")
         stdout, stderr = proc.stdout.read(), proc.stderr.read()
+        output = stdout + "\n" + stderr
+
         live.remove(proc)
         observation = dict(case=name, status=status, stdout=stdout, stderr=stderr)
         records.append(observation)
+
         match = re.search(r"STATS accepted=(\d+) completed=(\d+) failed=(\d+) "
                           r"cancelled=(\d+) accept_failures=(\d+) "
                           r"handler_rejections=(\d+) peak_active=(\d+) "
                           r"resource_rejections=(\d+) deadlines=(\d+) "
-                          r"reserved=(\d+) peak_reserved=(\d+)", stderr)
+                          r"reserved=(\d+) peak_reserved=(\d+)", output)
         assert status == 0 and match, (name, status, stdout, stderr)
         stats = dict(zip(("accepted", "completed", "failed", "cancelled",
                           "accept_failures", "handler_rejections", "peak_active",
@@ -128,7 +131,7 @@ def main():
                           "peak_reserved"),
                          map(int, match.groups())))
         assert stats["reserved"] == 0, (name, stats)
-        assert ("FIRST_STOP_INCOMPLETE" in stderr) == expect_incomplete, (name, stderr)
+        assert ("FIRST_STOP_INCOMPLETE" in output) == expect_incomplete, (name, output)
         observation["stats"] = stats
         return stats
 
