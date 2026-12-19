@@ -1,5 +1,31 @@
 #!/usr/bin/env python3
-"""Bounded installed-Vix multi-connection HTTP/HTTPS qualification on Linux."""
+"""Bounded HTTP/HTTPS concurrency and lifecycle integration tests for Rix.
+
+This Linux-only test suite exercises the installed Vix CLI and the Rix
+multi-connection server examples through real HTTP and HTTPS clients.
+
+Coverage includes:
+- HTTP and HTTPS server builds and TLS certificate setup.
+- Concurrent connections, handler scheduling, and overload rejection.
+- Bounded connection admission and message resource reservations.
+- Session deadlines, graceful shutdown, and cancellation behavior.
+- TLS handshake isolation, failure recovery, and connection limits.
+- Keep-alive, request pipelining, and fragmented HTTP requests.
+- Streaming uploads, chunked responses, and malformed HTTP framing.
+- Slow-reader isolation and streaming resource recovery.
+- Thread counts, descriptors, linked libraries, and server statistics.
+
+The script records command results and server observations in a JSON file
+inside the selected artifact directory. It also enforces bounded wait times
+and performs process cleanup when a scenario fails.
+
+Run from a Linux environment with the Vix CLI, OpenSSL, curl, and readelf
+available. Use --development to select the installed CLI's development mode,
+--vix to select the CLI executable, and --artifacts to select the output path.
+
+Timing assertions are environment-dependent. Passing this suite does not
+constitute proof of complete concurrency or security correctness.
+"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -87,14 +113,17 @@ def main():
         except subprocess.TimeoutExpired:
             raise AssertionError(f"{name} did not stop within its test deadline")
         stdout, stderr = proc.stdout.read(), proc.stderr.read()
+        output = stdout + "\n" + stderr
+
         live.remove(proc)
         observation = dict(case=name, status=status, stdout=stdout, stderr=stderr)
         records.append(observation)
+
         match = re.search(r"STATS accepted=(\d+) completed=(\d+) failed=(\d+) "
                           r"cancelled=(\d+) accept_failures=(\d+) "
                           r"handler_rejections=(\d+) peak_active=(\d+) "
                           r"resource_rejections=(\d+) deadlines=(\d+) "
-                          r"reserved=(\d+) peak_reserved=(\d+)", stderr)
+                          r"reserved=(\d+) peak_reserved=(\d+)", output)
         assert status == 0 and match, (name, status, stdout, stderr)
         stats = dict(zip(("accepted", "completed", "failed", "cancelled",
                           "accept_failures", "handler_rejections", "peak_active",
@@ -102,7 +131,7 @@ def main():
                           "peak_reserved"),
                          map(int, match.groups())))
         assert stats["reserved"] == 0, (name, stats)
-        assert ("FIRST_STOP_INCOMPLETE" in stderr) == expect_incomplete, (name, stderr)
+        assert ("FIRST_STOP_INCOMPLETE" in output) == expect_incomplete, (name, output)
         observation["stats"] = stats
         return stats
 
@@ -224,7 +253,10 @@ def main():
         proc, port = spawn()
         idle = resource_sample(proc)
         plain_dependencies = link_dependencies(idle["pid"])
-        assert "libssl" not in plain_dependencies and "libcrypto" not in plain_dependencies
+        assert (
+            "libssl" not in plain_dependencies
+            and "libcrypto" not in plain_dependencies
+        )
         slow_socket = socket.create_connection(("127.0.0.1", port), timeout=2)
         slow_socket.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
         time.sleep(0.08)
@@ -296,10 +328,16 @@ def main():
             queued = pool.submit(curl, port, "/slow")
             for _ in range(30):
                 handler_state = current(proc)
-                if handler_state["running_handlers"] == 1 and handler_state["pending_handlers"] == 1:
+                if (
+                    handler_state["running_handlers"] == 1
+                    and handler_state["pending_handlers"] == 1
+                ):
                     break
                 time.sleep(0.02)
-            assert handler_state["running_handlers"] == 1 and handler_state["pending_handlers"] == 1, handler_state
+            assert (
+                handler_state["running_handlers"] == 1
+                and handler_state["pending_handlers"] == 1
+            ), handler_state
             rejected = curl(port)
             assert rejected["status"] != 0, rejected
             check_ok(running.result(timeout=4), "RIX_MULTI_OK")
@@ -347,9 +385,10 @@ def main():
         secure_dependencies = link_dependencies(resource_sample(proc)["pid"])
         assert "libssl" in secure_dependencies and "libcrypto" in secure_dependencies
         ssl_context = ssl.create_default_context(cafile=str(cert))
-        tls_socket = ssl_context.wrap_socket(socket.create_connection(("127.0.0.1", port),
-                                                               timeout=2),
-                                             server_hostname="localhost")
+        tls_socket = ssl_context.wrap_socket(
+            socket.create_connection(("127.0.0.1", port), timeout=2),
+            server_hostname="localhost"
+        )
         tls_socket.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
         time.sleep(0.08)
         secure_fast = curl(port, https=True)
